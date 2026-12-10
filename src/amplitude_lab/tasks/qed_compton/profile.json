@@ -1,0 +1,14 @@
+{
+  "task_id": "qed_compton",
+  "particles": ["e-", "gamma", "e-", "gamma"],
+  "external_gauge_bosons": ["gamma"],
+  "loop_order": 0,
+  "gauge_group": "U(1)",
+  "output_target": "spin_avg_M2",
+  "masses": {"e": "m"},
+  "final_keys": ["M2_avg"],
+  "checker_ids": ["structural", "qed_tree"],
+  "mandelstam_sum": "2*m**2",
+  "crossing": "s<->u",
+  "canonical_substeps": ["lagrangian", "feyn_rules", "amp_s", "amp_u_crossing", "ward_check", "onshell_numerator", "gamma_contract_4d", "trace_ss", "trace_uu", "trace_su_interference", "to_mandelstam", "final"]
+}

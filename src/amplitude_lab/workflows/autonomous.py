@@ -10,154 +10,65 @@ import tempfile
 import threading
 import time
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
 from .audit_format import IssueLedger, ParsedAudit, decide, parse_audit
+from .checks import CheckContext, get_checkers, run_checks
+from .invariants import conventions_from_prompt, lagrangian_sign_from_text
+from .ledger import EqLedger, extract_final_expr, markovian_prompt
 from .llm import LLMError
-from .verification import (
-    CHECK_QUANTITY,
-    failed_check_feedback,
-    lint_final_block,
-    parsed_expressions,
-    safe_syntax_spec,
-    verify_final_answer,
+from .plan_parse import ( 
+    _JSON_FENCE,
+    _STEP_ID,
+    DerivationStep,
+    DerivationSubstep,
+    PlanError,
+    _json_object,
+    _plan_overview,
+    parse_plan,
 )
-from .invariants import (
-    conventions_from_prompt,
-    lagrangian_sign_from_text,
-    verify_invariants,
+from .profile import TheoryProfile, build_notation_contract, classify_profile, load_profile
+from .prompts import assemble
+from .reporting import (  
+    _format_audit_response,
+    _render_markdown_reports,
+    _render_report,
+    _render_response,
+    _render_steps_report,
+    _write_shareable_reports,
+    _write_markdown_reports,
+)
+from .verification import (
+    lint_final_block,
+    safe_syntax_spec,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
-PLAN_SYSTEM = (
-    "You are a research-planning assistant for quantum field theory. Read only the supplied "
-    "problem and identify the theory, requested quantity, and assumptions that affect the "
-    "derivation. Formulate the theory's explicit Lagrangian from its name and stated "
-    "conventions; do not require the user to provide the full Lagrangian. If the theory does "
-    "not determine it uniquely, make the ambiguity explicit in assumptions. Conventions the "
-    "problem states explicitly are BINDING: never override them with a physical preference "
-    "such as vacuum stability, and never record a stated convention as an ambiguity. The first plan  "
-    "step must establish and justify this Lagrangian so it can be independently audited. "
-    "Break parent steps into small auditable substeps and include a non-empty `substeps` array "
-    "on each parent; child dependencies are local to that parent. "
-    "Select a suitable approach rather than forcing a fixed checklist: include "
-    "kinematics, Feynman rules, diagrams, symmetry factors, loop integration, regularization, "
-    "renormalization, crossing, or other work only when applicable to this problem. Make the "
-    "plan dependency-ordered and complete enough to derive and check the requested quantity, "
-    "using 5-12 concise steps and keeping the interpretation and strategy to 1-3 sentences each. "
-    "Do not solve any step, state expected answers, or use external sources, "
-    "web search, or other models. Avoid private chain-of-thought; give only a concise "
-    "interpretation and approach summary in Markdown. Delimit inline mathematics with `$...$` "
-    "and displayed equations with `$$...$$`. Output only JSON with shape "
-    '{"interpretation":"problem and requested quantity","lagrangian":"explicit proposed '
-    'Lagrangian and conventions","strategy":"chosen approach",'
-    '"assumptions":["explicit assumption"],"steps":[{"id":"short_id",'
-    '"goal":"one mathematical deliverable","depends_on":["earlier_id"],'
-    '"substeps":[{"id":"child_id","goal":"one bounded deliverable",'
-    '"depends_on":["earlier_child_id"]}]}]} . '
-    "Use 5-12 steps and an empty assumptions list when none are needed. Make the first step "
-    "establish the Lagrangian and a short notation contract: define the denominator-only "
-    "integral, specify where mu^{2 eps} and coupling factors live, and state sign/i conventions "
-    "for A, Disc, and the i0 prescription. Define every object used by multiple steps in an "
-    "earlier step, and make that defining step a dependency of every step that uses the object. "
-    "Do not create independent steps that compute the same quantity. Put physics cross-checks "
-    "(optical theorem, crossing, mu-independence) in a late dedicated step, not inside "
-    "derivation steps. Only the last step produces the final answer block."
+_DEFAULT_PROFILE = TheoryProfile.from_dict(
+    {
+        "task_id": "phi4_dim4",
+        "particles": ["phi", "phi", "phi", "phi"],
+        "loop_order": 1,
+        "gauge_group": "none",
+        "output_target": "amplitude_A",
+        "final_keys": ["A_tree", "A_loop", "beta_c4"],
+        "checker_ids": ["phi4_reference"],
+    }
 )
+PLAN_SYSTEM = assemble("plan", _DEFAULT_PROFILE)
+DERIVATION_SYSTEM = assemble("derive", _DEFAULT_PROFILE)
+AUDIT_SYSTEM = assemble("audit", _DEFAULT_PROFILE)
 
-DERIVATION_SYSTEM = (
-    "You are an independent quantum field theory derivation agent. Derive only the requested "
-    "mathematical step from the planner's proposed Lagrangian, assumptions, and accepted "
-    "dependency checkpoints. For the Lagrangian-establishing step, independently derive and "
-    "justify the Lagrangian from the named theory and conventions; flag ambiguity rather than "
-    "silently accepting an unsupported choice. Do not assume a target amplitude or quote an "
-    "unsupported remembered result. You have no web search, external solutions, or other LLM "
-    "assistance. Be concise but checkable: state definitions needed, show essential intermediate "
-    "equations, explain non-obvious signs or factors, then give the result and a dimensional or "
-    "limiting-case sanity check. Full physics cross-checks belong to a later step. Avoid repeating "
-    "the problem or adding lengthy prose; expand only enough to "
-    "verify nontrivial algebra and do not skip essential steps. Use clear Markdown and delimit "
-    "inline mathematics with `$...$` and displayed equations with `$$...$$`. Do not provide "
-    "private chain-of-thought. Always obey the notation contract in the accepted checkpoints; "
-    "never redefine a symbol they define. Conventions stated explicitly in original_problem "
-    "and hard_constraints OUTRANK the planner, the notation contract, and every accepted "
-    "checkpoint. If a checkpoint contradicts them, follow original_problem, say so in one line, "
-    "and apply the documented mapping to the affected results. Compute scratch work silently and never write  "
-    "retractions ('wait', 'let me redo'); show only the clean chain. End with a `checkpoint` "
-    "block listing this step's key results; emit a `final` block only if the task says this is "
-    "the last step. REVISION MODE: if you are given a previous proposal and audit issues, treat "
-    "the issues as the work list. Re-derive each flagged item from scratch, independently, "
-    "without assuming the auditor is right or wrong. Items not flagged stay unchanged unless "
-    "the re-derivation forces a change; if it does, say so in one line. Output the full clean "
-    "step, then a short 'Revision notes' section: one line per issue id saying what you "
-    "re-derived and whether the result changed. In REVISION MODE follow the user message exactly: "
-    "patch only flagged items, copy the rest verbatim, end with Revision notes."
-)
 
-AUDIT_SYSTEM = (
-    "You are a skeptical but scoped quantum field theory auditor. Audit only this step's stated "
-    "goal and deliverables against the accepted checkpoints. You may recompute key quantities "
-    "privately to verify them, but never supply a corrected formula; point to the exact equation, "
-    "say what is inconsistent, and say what to re-derive. Classify each issue as BLOCKING (changes "
-    "a result, a sign, a factor of i, a coefficient, or a power of mu, "
-    "violating the stated goal or the "
-    "notation contract, or contains an unresolved retraction) or MINOR (presentation or optional "
-    "improvement). Do not raise issues that belong to other steps; if an accepted checkpoint is "
-    "wrong, report it separately with its step ID. You are given your previous issues: first "
-    "state, for each, RESOLVED or STILL OPEN with evidence. Do not introduce new blocking "
-    "issues on parts you already passed unless a change made them wrong. ACCEPT if there are no "
-    "blocking issues. Output exactly:\n"
-    "VERDICT: ACCEPT|REJECT\n"
-    "PREVIOUS: <id>: RESOLVED|OPEN: <evidence>   (one per line, or 'none')\n"
-    "BLOCKING: <id> | <equation/location> | <what is inconsistent> | "
-    "<what to re-derive>   (one per line, or 'none')\n"
-    "MINOR: <id> | <note>   (one per line, or 'none')\n"
-    "INVALIDATE: <current|accepted step id|parent step id|none>\n"
-    "When auditing a nested substep, use 'current' for a local rejection. Naming "
-    "its parent step id on a rejection invalidates that parent's full substep subtree "
-    "and dependent checkpoints; name a specific child checkpoint to invalidate only "
-    "that child and its dependents.\n"
-    "Conventions stated explicitly in original_problem and hard_constraints are BINDING. A "
-    "proposal that redefines them (opposite sign for the interaction coefficient, a renamed "
-    "symbol the problem defines, a different amplitude or scheme convention) is BLOCKING even "
-    "if internally consistent, and even if the planner or an accepted checkpoint made the same "
-    "choice. Physical preference such as vacuum stability never overrides a stated convention; "
-    "report that as MINOR at most. When a deterministic check reports a sign opposite to the "
-    "reference, treat it as a convention violation, not a formatting issue. "
-    "Write math in plain text without backslashes. "
-)
-
-_STEP_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
-_JSON_FENCE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
 _FINAL_BLOCK = re.compile(r"```final\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _CHECKPOINT_BLOCK = re.compile(r"```checkpoint\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
-_RETRACTION = re.compile(r"\b(wait,|let me redo|let me recompute|actually,)", re.IGNORECASE)
-_BLOCKING_ID = re.compile(r"(?m)^BLOCKING:\s*([^|\s]+)\s*\|", re.IGNORECASE)
-_PREVIOUS_LINE = re.compile(r"(?im)^PREVIOUS:\s*([^:\s]+)\s*:\s*(RESOLVED|STILL OPEN|OPEN)\b")
-_MINOR_LINE = re.compile(r"(?im)^MINOR:\s*(?!none\s*$)(.+)$")
-
-
-class PlanError(ValueError):
-    """The model did not return a usable, acyclic derivation plan."""
-
-
-@dataclass(frozen=True)
-class DerivationStep:
-    id: str
-    goal: str
-    depends_on: tuple[str, ...]
-    substeps: tuple["DerivationSubstep", ...] = ()
-    explicit_substeps: bool = False
-
-
-@dataclass(frozen=True)
-class DerivationSubstep:
-    id: str
-    goal: str
-    depends_on: tuple[str, ...]
+_RETRACTION = re.compile(
+    r"\b(?:wait[,.!]|let me (?:redo|recompute|start over)|scratch that|i made an error)",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -217,235 +128,6 @@ class AutonomousResult:
         return value
 
 
-def _json_object(text: str) -> dict:
-    match = _JSON_FENCE.match(text or "")
-    candidate = match.group(1) if match else (text or "").strip()
-    value = json.loads(candidate)
-    if not isinstance(value, dict):
-        raise ValueError("expected a JSON object")
-    return value
-
-
-def parse_plan(text: str) -> list[DerivationStep]:
-    try:
-        payload = _json_object(text)
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise PlanError(f"derivation plan is not valid JSON: {exc}") from None
-    raw_steps = payload.get("steps")
-    if not isinstance(raw_steps, list) or not 1 <= len(raw_steps) <= 30:
-        raise PlanError("plan must contain between 1 and 30 steps")
-    steps = []
-    seen = set()
-    total_children = 0
-    for row in raw_steps:
-        if not isinstance(row, dict):
-            raise PlanError("each plan entry must be an object")
-        step_id, goal, dependencies = row.get("id"), row.get("goal"), row.get("depends_on", [])
-        if not isinstance(step_id, str) or not _STEP_ID.fullmatch(step_id) or step_id in seen:
-            raise PlanError(f"invalid or duplicate step ID {step_id!r}")
-        if not isinstance(goal, str) or not goal.strip() or len(goal) > 500:
-            raise PlanError(f"step {step_id!r} must have a non-empty goal of at most 500 chars")
-        if (
-            not isinstance(dependencies, list)
-            or any(not isinstance(item, str) for item in dependencies)
-            or len(dependencies) != len(set(dependencies))
-            or any(item not in seen for item in dependencies)
-        ):
-            raise PlanError(f"step {step_id!r} dependencies must refer to unique earlier steps")
-        explicit_substeps = "substeps" in row
-        if explicit_substeps:
-            if set(row) != {"id", "goal", "depends_on", "substeps"}:
-                raise PlanError(f"step {step_id!r} has unknown fields")
-            raw_children = row["substeps"]
-            if not isinstance(raw_children, list) or not 1 <= len(raw_children) <= 20:
-                raise PlanError(f"step {step_id!r} must contain between 1 and 20 substeps")
-            substeps = []
-            child_ids = set()
-            for child in raw_children:
-                if not isinstance(child, dict) or set(child) - {"id", "goal", "depends_on"}:
-                    raise PlanError(f"substeps in {step_id!r} must use the exact child schema")
-                child_id, child_goal = child.get("id"), child.get("goal")
-                child_deps = child.get("depends_on", [])
-                if (
-                    not isinstance(child_id, str)
-                    or not _STEP_ID.fullmatch(child_id)
-                    or child_id in child_ids
-                ):
-                    raise PlanError(f"invalid or duplicate substep ID {child_id!r} in {step_id!r}")
-                if (
-                    not isinstance(child_goal, str)
-                    or not child_goal.strip()
-                    or len(child_goal) > 500
-                ):
-                    raise PlanError(
-                        f"substep {child_id!r} must have a non-empty goal of at most 500 chars"
-                    )
-                if (
-                    not isinstance(child_deps, list)
-                    or any(not isinstance(item, str) for item in child_deps)
-                    or len(child_deps) != len(set(child_deps))
-                    or any(item not in child_ids for item in child_deps)
-                ):
-                    raise PlanError(
-                        f"substep {child_id!r} dependencies must refer to unique earlier substeps"
-                    )
-                substeps.append(DerivationSubstep(child_id, child_goal.strip(), tuple(child_deps)))
-                child_ids.add(child_id)
-        else:
-            # Legacy parent-only entries historically tolerated unrelated extra keys.
-            substeps = [DerivationSubstep("main", goal.strip(), ())]
-        total_children += len(substeps)
-        if total_children > 120:
-            raise PlanError("plan must contain at most 120 substeps")
-        steps.append(
-            DerivationStep(
-                step_id,
-                goal.strip(),
-                tuple(dependencies),
-                tuple(substeps),
-                explicit_substeps,
-            )
-        )
-        seen.add(step_id)
-    return steps
-
-
-def _plan_overview(text: str) -> tuple[str, str, str, list[str]]:
-    try:
-        payload = _json_object(text)
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise PlanError(f"derivation plan is not valid JSON: {exc}") from None
-    interpretation = payload.get("interpretation", "")
-    lagrangian = payload.get("lagrangian", "")
-    strategy = payload.get("strategy", "")
-    assumptions = payload.get("assumptions", [])
-    if not isinstance(interpretation, str) or len(interpretation) > 2000:
-        raise PlanError("plan interpretation must be text of at most 2000 characters")
-    if not isinstance(lagrangian, str) or not lagrangian.strip() or len(lagrangian) > 4000:
-        raise PlanError("plan must provide an explicit Lagrangian of at most 4000 characters")
-    if not isinstance(strategy, str) or len(strategy) > 2000:
-        raise PlanError("plan strategy must be text of at most 2000 characters")
-    if (
-        not isinstance(assumptions, list)
-        or len(assumptions) > 20
-        or any(
-            not isinstance(item, str) or not item.strip() or len(item) > 500 for item in assumptions
-        )
-    ):
-        raise PlanError("plan assumptions must be up to 20 non-empty strings of at most 500 chars")
-    return (
-        interpretation.strip(),
-        lagrangian.strip(),
-        strategy.strip(),
-        [item.strip() for item in assumptions],
-    )
-
-
-def _audit_response(text: str, valid_targets: set[str], current_id: str) -> tuple[str, str, str]:
-    try:
-        payload = _json_object(text)
-    except (json.JSONDecodeError, ValueError):
-        payload = None
-    if payload is None:
-        return _structured_audit_response(text, valid_targets, current_id)
-    verdict = payload.get("verdict")
-    target = payload.get("target_step_id")
-    diagnostic = payload.get("diagnostic")
-    if verdict not in ("ACCEPT", "REJECT"):
-        return "UNCERTAIN", current_id, "Audit verdict was missing or invalid; re-derive this step."
-    if not isinstance(target, str) or target not in valid_targets:
-        return (
-            "UNCERTAIN",
-            current_id,
-            "Audit target was not the current step or accepted checkpoint; re-derive the step.",
-        )
-    if verdict == "ACCEPT" and target != current_id:
-        return (
-            "UNCERTAIN",
-            current_id,
-            "Audit accepted the current step but targeted an earlier checkpoint; re-derive it.",
-        )
-    if not isinstance(diagnostic, str) or not diagnostic.strip():
-        return "UNCERTAIN", current_id, "Audit omitted its diagnostic; re-derive this step."
-    return verdict, target, diagnostic.strip()
-
-
-def _structured_audit_response(
-    text: str, valid_targets: set[str], current_id: str
-) -> tuple[str, str, str]:
-    verdict_match = re.search(r"(?m)^VERDICT:\s*(ACCEPT|REJECT)\s*$", text)
-    invalidate_match = re.search(r"(?m)^INVALIDATE:\s*(\S+)\s*$", text)
-    if verdict_match is None or invalidate_match is None:
-        return "UNCERTAIN", current_id, "Audit response did not match the required format."
-
-    verdict = verdict_match.group(1)
-    target = invalidate_match.group(1)
-    if target.casefold() == "none":
-        target = current_id
-    elif target not in valid_targets:
-        return (
-            "UNCERTAIN",
-            current_id,
-            "Audit invalidation target was not the current step or an accepted checkpoint.",
-        )
-    if verdict == "ACCEPT" and target != current_id:
-        return (
-            "UNCERTAIN",
-            current_id,
-            "Audit accepted the current step but targeted an earlier checkpoint.",
-        )
-
-    blocking = re.findall(r"(?m)^BLOCKING:\s*(?!none\s*$)(.+)$", text)
-    if verdict == "ACCEPT" and blocking:
-        return "UNCERTAIN", current_id, "Audit accepted the step while reporting blocking issues."
-    if verdict == "REJECT" and not blocking:
-        return (
-            "UNCERTAIN",
-            current_id,
-            ("Audit rejected the step without reporting a blocking issue."),
-        )
-
-    previous_open = re.findall(r"(?m)^PREVIOUS:\s*(.+)$", text)
-    previous_open = [
-        issue for issue in previous_open if re.search(r":\s*(?:STILL OPEN|OPEN)\s*:", issue)
-    ]
-    minor = re.findall(r"(?m)^MINOR:\s*(?!none\s*$)(.+)$", text)
-    diagnostics = blocking + previous_open + minor
-    if not diagnostics:
-        diagnostics = ["Audit accepted the step with no blocking issues."]
-    return verdict, target, "\n".join(diagnostics)
-
-
-def _format_audit_response(text: str) -> str:
-    if not text.strip():
-        return "No complete audit response was recorded."
-    try:
-        payload = _json_object(text)
-    except (json.JSONDecodeError, ValueError):
-        return text
-
-    sections = []
-    verdict = payload.get("verdict")
-    target = payload.get("target_step_id")
-    diagnostic = payload.get("diagnostic")
-    if isinstance(verdict, str):
-        sections.append(f"**Verdict:** {verdict}")
-    if isinstance(target, str):
-        sections.append(f"**Review target:** `{target}`")
-    if isinstance(diagnostic, str):
-        sections.extend(
-            [
-                "",
-                "**Auditor's explanation:**",
-                "",
-                diagnostic or "No explanation supplied.",
-            ]
-        )
-    if not sections:
-        return text
-    return "\n".join(sections)
-
-
 def _hygiene_problem(proposal: str, is_last_step: bool) -> str:
     """Harness-level output checks that run before any audit call."""
     if not is_last_step and _FINAL_BLOCK.search(proposal):
@@ -457,16 +139,6 @@ def _hygiene_problem(proposal: str, is_last_step: bool) -> str:
             "re-derive and show only the clean chain."
         )
     return ""
-
-
-def _issue_ids(text: str) -> list[str]:
-    return [item.casefold() for item in _BLOCKING_ID.findall(text)]
-
-
-def _ledger_update(ledger: dict[str, str], audit_text: str) -> None:
-    """Apply PREVIOUS lines from a re-audit to an OPEN/RESOLVED ledger."""
-    for issue_id, status in _PREVIOUS_LINE.findall(audit_text):
-        ledger[issue_id.casefold()] = "RESOLVED" if status.upper() == "RESOLVED" else "OPEN"
 
 
 def _complete(llm, system, messages, on_token: Callable[[str], None]) -> str:
@@ -525,382 +197,6 @@ class _RunLog:
                     raise LLMError(message) from None
 
 
-def _descendants(step_id: str, steps: list[DerivationStep]) -> set[str]:
-    invalid = {step_id}
-    changed = True
-    while changed:
-        changed = False
-        for step in steps:
-            if step.id not in invalid and any(dep in invalid for dep in step.depends_on):
-                invalid.add(step.id)
-                changed = True
-    return invalid
-
-
-def _ancestors(step_id: str, step_by_id: dict[str, DerivationStep]) -> set[str]:
-    ancestors = set()
-    pending = list(step_by_id[step_id].depends_on)
-    while pending:
-        dependency = pending.pop()
-        if dependency not in ancestors:
-            ancestors.add(dependency)
-            pending.extend(step_by_id[dependency].depends_on)
-    return ancestors
-
-
-def _render_report(result: AutonomousResult, accepted_children: dict | None = None) -> str:
-    accepted_children = accepted_children or {}
-    accepted_parents = {row["step_id"] for row in result.accepted_steps}
-    sections = [
-        f"# Autonomous derivation: {result.task}",
-        "",
-        f"- Status: **{result.status}**",
-        f"- Derivation model: `{result.derivation_model}`",
-        f"- Audit model: `{result.audit_model}`",
-        "",
-        "## Problem interpretation",
-        "",
-        result.interpretation or "Not supplied by the planner.",
-        "",
-        "## Planner-proposed Lagrangian",
-        "",
-        result.lagrangian or "Not supplied by the planner.",
-        "",
-        "## Selected approach",
-        "",
-        result.strategy or "Not supplied by the planner.",
-        "",
-        "## Planning assumptions",
-        "",
-        *(
-            [f"- {assumption}" for assumption in result.assumptions]
-            if result.assumptions
-            else ["No additional assumptions listed."]
-        ),
-        "",
-        "## Derivation plan",
-        "",
-    ]
-    for step in result.plan:
-        dependencies = ", ".join(step["depends_on"]) or "none"
-        sections.append(f"- `{step['id']}`: {step['goal']} (depends on: {dependencies})")
-        for child in step.get("substeps", []):
-            child_dependencies = ", ".join(child["depends_on"]) or "none"
-            sections.append(
-                f"  - `{step['id']}.{child['id']}`: {child['goal']} "
-                f"(depends on: {child_dependencies})"
-            )
-    sections.extend(["", "## Accepted derivation", ""])
-    for row in result.accepted_steps:
-        sections.extend([f"### {row['step_id']}: {row['goal']}", "", row["content"], ""])
-        for child in row.get("substeps", []):
-            sections.extend(
-                [
-                    f"#### {row['step_id']}.{child['substep_id']}: {child['goal']}",
-                    "",
-                    child["content"],
-                    "",
-                ]
-            )
-    for step in result.plan:
-        if step["id"] in accepted_parents:
-            continue
-        partial_children = [
-            (child, accepted_children[f"{step['id']}.{child['id']}"])
-            for child in step.get("substeps", [])
-            if f"{step['id']}.{child['id']}" in accepted_children
-        ]
-        if not partial_children:
-            continue
-        sections.extend([f"### {step['id']}: {step['goal']} (parent not accepted)", ""])
-        for child, accepted_child in partial_children:
-            sections.extend(
-                [
-                    f"#### {step['id']}.{child['id']}: {child['goal']}",
-                    "",
-                    accepted_child["content"],
-                    "",
-                    "Child audit:",
-                    "",
-                    _format_audit_response(accepted_child["audit"]),
-                    "",
-                ]
-            )
-    sections.extend(["## Attempts and audit history", ""])
-    for attempt in result.attempts:
-        title_id = attempt.step_id
-        if attempt.substep_id:
-            title_id += f".{attempt.substep_id}"
-        sections.extend(
-            [
-                f"### {title_id}, attempt {attempt.attempt}: {attempt.status}",
-                "",
-                f"Audit verdict: {attempt.verdict}",
-                "",
-                f"Diagnostic: {attempt.diagnostic}",
-                "",
-                "Auditor response:",
-                "",
-                _format_audit_response(attempt.audit_response),
-                "",
-                "Proposal:",
-                "",
-                attempt.proposal,
-                "",
-            ]
-        )
-    sections.extend(["## Backtracking history", ""])
-    if result.backtracking:
-        for row in result.backtracking:
-            sections.append(
-                f"- Reopened `{row.target_step_id}`; invalidated "
-                f"{', '.join(row.invalidated_steps)}: {row.diagnostic}"
-            )
-    else:
-        sections.append("No backtracking was required.")
-    if result.child_statuses:
-        sections.extend(["", "## Substep progress", ""])
-        for node_id, child in result.child_statuses.items():
-            sections.append(
-                f"- `{node_id}`: **{child['status']}** ({child['attempts']} attempt(s))"
-            )
-    sections.extend(["", "## Deterministic verification", ""])
-    sections.append(json.dumps(result.verification, indent=2, ensure_ascii=False))
-    sections.extend(["", "## Final amplitude", ""])
-    sections.append(result.final_amplitude or "No final amplitude was accepted.")
-    if result.error:
-        sections.extend(["", "## Workflow error", "", result.error])
-    sections.append("")
-    return "\n".join(sections)
-
-
-def _render_steps_report(result: AutonomousResult, accepted_children: dict | None = None) -> str:
-    accepted_children = accepted_children or {}
-    accepted = {row["step_id"]: row for row in result.accepted_steps}
-    attempts_by_step: dict[str, list[StepAttempt]] = {}
-    for attempt in result.attempts:
-        attempts_by_step.setdefault(attempt.step_id, []).append(attempt)
-
-    sections = [
-        f"# Derivation steps: {result.task}",
-        "",
-        f"- Run status: **{result.status}**",
-        "",
-        "## Problem interpretation",
-        "",
-        result.interpretation or "Not supplied by the planner.",
-        "",
-        "## Planner-proposed Lagrangian",
-        "",
-        result.lagrangian or "Not supplied by the planner.",
-        "",
-        "## Selected approach",
-        "",
-        result.strategy or "Not supplied by the planner.",
-        "",
-    ]
-    for index, step in enumerate(result.plan, start=1):
-        step_id = step["id"]
-        row = accepted.get(step_id)
-        dependencies = ", ".join(step["depends_on"]) or "none"
-        sections.extend(
-            [
-                f"## Step {index}: {step['goal']}",
-                "",
-                f"- ID: `{step_id}`",
-                f"- Dependencies: {dependencies}",
-                f"- Status: **{'accepted' if row else 'not accepted'}**",
-                "",
-            ]
-        )
-        if row:
-            sections.extend(["### Accepted result", "", row["content"], ""])
-            sections.extend(["### AI audit", "", _format_audit_response(row["audit"]), ""])
-        for child in step.get("substeps", []):
-            qualified = f"{step_id}.{child['id']}"
-            child_state = result.child_statuses.get(qualified, {})
-            sections.extend(
-                [
-                    f"### Substep {child['id']}: {child['goal']}",
-                    "",
-                    f"- Status: **{child_state.get('status', 'pending')}**",
-                    "",
-                ]
-            )
-            accepted_child = accepted_children.get(qualified)
-            if accepted_child is None:
-                accepted_child = next(
-                    (
-                        value
-                        for value in (row or {}).get("substeps", [])
-                        if value["substep_id"] == child["id"]
-                    ),
-                    None,
-                )
-            if accepted_child:
-                sections.extend(
-                    [
-                        accepted_child["content"],
-                        "",
-                        "#### Child audit",
-                        "",
-                        _format_audit_response(accepted_child["audit"]),
-                        "",
-                    ]
-                )
-        for attempt in attempts_by_step.get(step_id, []):
-            attempt_heading = (
-                f"### Child {attempt.substep_id} attempt {attempt.attempt}: {attempt.status}"
-                if attempt.substep_id
-                else f"### Attempt {attempt.attempt}: {attempt.status}"
-            )
-            sections.extend(
-                [
-                    attempt_heading,
-                    "",
-                    f"AI audit verdict: **{attempt.verdict}**",
-                    "",
-                    f"Diagnostic: {attempt.diagnostic or 'None'}",
-                    "",
-                    "#### Proposed work",
-                    "",
-                    attempt.proposal or "No proposal was produced.",
-                    "",
-                    "#### Audit response",
-                    "",
-                    _format_audit_response(attempt.audit_response),
-                    "",
-                ]
-            )
-            if attempt.deterministic_checks is not None:
-                sections.extend(
-                    [
-                        "#### Deterministic checks",
-                        "",
-                        "```json",
-                        json.dumps(attempt.deterministic_checks, indent=2, ensure_ascii=False),
-                        "```",
-                        "",
-                    ]
-                )
-    sections.extend(["## Backtracking", ""])
-    if result.backtracking:
-        for item in result.backtracking:
-            sections.append(
-                f"- Returned to `{item.target_step_id}`; invalidated "
-                f"{', '.join(item.invalidated_steps)}: {item.diagnostic}"
-            )
-    else:
-        sections.append("No backtracking was recorded.")
-    sections.extend(["", "## Deterministic verification", ""])
-    sections.append(json.dumps(result.verification, indent=2, ensure_ascii=False))
-    if result.error:
-        sections.extend(["", "## Workflow error", "", result.error])
-    sections.append("")
-    return "\n".join(sections)
-
-
-def _render_response(result: AutonomousResult, accepted_children: dict | None = None) -> str:
-    accepted_children = accepted_children or {}
-    accepted_parents = {row["step_id"] for row in result.accepted_steps}
-    sections = [
-        f"# Derivation response: {result.task}",
-        "",
-        f"- Status: **{result.status}**",
-        "",
-        "## Problem",
-        "",
-        result.interpretation or "No problem interpretation was produced.",
-        "",
-        "## Proposed Lagrangian and conventions",
-        "",
-        result.lagrangian or "No Lagrangian was produced.",
-        "",
-        "## Derivation",
-        "",
-    ]
-    if result.accepted_steps:
-        for row in result.accepted_steps:
-            sections.append(f"### {row['goal']}\n\n{row['content']}\n")
-            for child in row.get("substeps", []):
-                sections.append(
-                    f"#### {child['substep_id']}: {child['goal']}\n\n{child['content']}\n"
-                )
-    else:
-        if not accepted_children:
-            sections.append("No derivation steps were accepted.")
-    for step in result.plan:
-        if step["id"] in accepted_parents:
-            continue
-        partial_children = [
-            (child, accepted_children[f"{step['id']}.{child['id']}"])
-            for child in step.get("substeps", [])
-            if f"{step['id']}.{child['id']}" in accepted_children
-        ]
-        if partial_children:
-            sections.append(f"### {step['goal']} (parent not accepted)\n")
-            for child, accepted_child in partial_children:
-                sections.append(f"#### {child['goal']}\n\n{accepted_child['content']}\n")
-    sections.extend(["## Result", "", result.final_amplitude or "No final result was accepted."])
-    if result.verification:
-        passed = result.verification.get("passed")
-        status = "passed" if passed is True else "failed" if passed is False else "unavailable"
-        sections.extend(["", f"Verification: **{status}**."])
-    if result.error:
-        sections.extend(["", f"Workflow error: {result.error}"])
-    sections.append("")
-    return "\n".join(sections)
-
-
-def _render_markdown_reports(
-    result: AutonomousResult, accepted_children: dict | None = None
-) -> tuple[dict[str, str], bool]:
-    renderers = (
-        ("result.md", _render_report),
-        ("steps.md", _render_steps_report),
-        ("response.md", _render_response),
-    )
-    contents = {}
-    succeeded = True
-    for filename, renderer in renderers:
-        try:
-            contents[filename] = renderer(result, accepted_children)
-        except Exception:
-            succeeded = False
-            _LOGGER.warning(
-                "Could not render autonomous report %s",
-                Path(result.run_dir) / filename,
-                exc_info=True,
-            )
-    return contents, succeeded
-
-
-def _write_markdown_reports(
-    result: AutonomousResult,
-    accepted_children: dict | None = None,
-    rendered: dict[str, str] | None = None,
-) -> bool:
-    run_dir = Path(result.run_dir)
-    if rendered is None:
-        rendered, render_succeeded = _render_markdown_reports(result, accepted_children)
-    else:
-        render_succeeded = len(rendered) == 3
-    succeeded = render_succeeded
-    for filename in ("result.md", "steps.md", "response.md"):
-        if filename not in rendered:
-            continue
-        try:
-            (run_dir / filename).write_text(rendered[filename], encoding="utf-8")
-        except Exception:
-            succeeded = False
-            _LOGGER.warning(
-                "Could not refresh autonomous report %s",
-                run_dir / filename,
-                exc_info=True,
-            )
-    return succeeded
-
-
 class _SnapshotError(OSError):
     def __init__(self, message: str, code: str, replaced: bool = False):
         super().__init__(message)
@@ -920,6 +216,39 @@ def _step_dict(step: DerivationStep) -> dict:
             for child in step.substeps
         ]
     return row
+
+
+def _step_establishes_lagrangian(step: DerivationStep) -> bool:
+    goals = [step.goal]
+    goals.extend(substep.goal for substep in step.substeps)
+    return any(re.search(r"lagrangian|action|\bL\s*=", goal, re.IGNORECASE) for goal in goals)
+
+
+def _planner_message(prompt: str, profile: TheoryProfile) -> str:
+    if not profile.canonical_substeps:
+        return prompt
+    canonical = "\n".join(f"- {step}" for step in profile.canonical_substeps)
+    return f"{prompt}\n\nRequired canonical substeps, in order:\n{canonical}"
+
+
+def _final_answer_text(content: str, final_keys: tuple[str, ...]) -> str:
+    blocks = _FINAL_BLOCK.findall(content or "")
+    if blocks:
+        return blocks[-1]
+    expressions = extract_final_expr(content)
+    if final_keys and all(key in expressions for key in final_keys):
+        return "\n".join(f"FINAL_EXPR: {key} = {expressions[key]}" for key in final_keys)
+    return content
+
+
+def _check_failure_feedback(verification: dict) -> str:
+    failed = [check for check in verification.get("checks", []) if not check.get("passed")]
+    lines = ["Deterministic checks failed:"]
+    lines.extend(f"- {check['name']}: {check['message']}" for check in failed)
+    quantities = sorted({check.get("quantity", "") for check in failed if check.get("quantity")})
+    if quantities:
+        lines.extend(["", "Quantities implicated: " + ", ".join(quantities)])
+    return "\n".join(lines)
 
 
 def _step_nodes(steps: list[DerivationStep]) -> list[dict]:
@@ -1001,39 +330,49 @@ def _atomic_checkpoint(path: Path, payload: dict) -> None:
 
 
 def _audit_payload(text: str, current_key: str) -> ParsedAudit:
-    try:
-        payload = _json_object(text)
-    except (json.JSONDecodeError, ValueError):
-        return parse_audit(text)
-    verdict = payload.get("verdict")
-    verdict = verdict.upper() if isinstance(verdict, str) else "MISSING"
-    diagnostic = payload.get("diagnostic")
-    raw_target = payload.get("target_step_id")
-    parsed = ParsedAudit(
-        verdict=verdict if verdict in ("ACCEPT", "REJECT") else "MISSING",
-        blocking=[diagnostic.strip()]
-        if verdict == "REJECT" and isinstance(diagnostic, str) and diagnostic.strip()
-        else [],
-        invalidate=(
-            "none"
-            if raw_target is None
-            or (
-                isinstance(raw_target, str)
-                and raw_target.casefold() in ("none", "current", current_key.casefold())
-            )
-            else str(raw_target)
-        ),
-    )
-    if "insert_substep" in payload or "INSERT_SUBSTEP" in payload:
-        parsed.format_errors.append("legacy JSON audits do not support INSERT_SUBSTEP")
-    if not isinstance(payload.get("diagnostic"), str) or not payload["diagnostic"].strip():
-        parsed.format_errors.append("legacy JSON audit omitted its diagnostic")
+    """Parse the line-based audit format; a JSON reply is a format error (triggers re-audit)."""
+    parsed = parse_audit(text)
+    stripped = (text or "").lstrip()
+    if stripped.startswith(("{", "`")) and parsed.verdict == "MISSING":
+        parsed.format_errors.append("JSON audit replies are not supported; use the line format")
     return parsed
+
+
+def _ledger_from_accepted(state: dict) -> EqLedger:
+    """Rebuild the equation ledger from accepted nodes (v1 snapshots have no ledger)."""
+    ledger = EqLedger()
+    for key, row in state.get("accepted", {}).items():
+        ledger.add_from(key, row.get("content", ""))
+    return ledger
+
+
+def _final_expr_problem(proposal: str, profile) -> str:
+    """QED profiles require FINAL_EXPR lines on every substep; phi4 does not."""
+    if getattr(profile, "output_target", "") not in {
+        "spin_avg_M2",
+        "renormalized_1loop",
+        "vacuum_polarization",
+        "form_factors",
+    }:
+        return ""
+    if not extract_final_expr(proposal):
+        return "Add FINAL_EXPR lines: `FINAL_EXPR: name = <python arithmetic>` (use ** and *)."
+    return ""
+
+
+def _final_expression_values(proposal: str) -> dict[str, str]:
+    values = extract_final_expr(proposal)
+    for block in _FINAL_BLOCK.findall(proposal or ""):
+        for line in block.splitlines():
+            key, separator, expression = line.partition("=")
+            if separator and key.strip().isidentifier() and expression.strip():
+                values[key.strip()] = expression.strip()
+    return values
 
 
 def _snapshot_state(state: dict) -> dict:
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "status": state["status"],
         "error": state.get("error", ""),
         "error_code": state.get("error_code"),
@@ -1062,6 +401,8 @@ def _snapshot_state(state: dict) -> dict:
         "strategy": state.get("strategy", ""),
         "assumptions": list(state.get("assumptions", [])),
         "planner_responses": list(state.get("planner_responses", [])),
+        "profile": state.get("profile", {}),
+        "eq_ledger": _ledger_from_accepted(state).to_dict(),
     }
 
 
@@ -1225,16 +566,6 @@ def run_autonomous_derivation(
         max_substep_retries = max_step_retries
     if not task.derivation_prompt.strip():
         raise ValueError(f"task {task.name!r} has no derivation prompt")
-    import copy as _copy
-
-    capped = []
-    for client in (derivation_llm, audit_llm):
-        if hasattr(client, "timeout") and float(client.timeout) > 119.0:
-            client = _copy.copy(client)
-            client.timeout = 119.0
-        capped.append(client)
-    derivation_llm, audit_llm = capped
-
     stamp = time.strftime("%Y%m%d-%H%M%S")
     run_dir = Path(runs_dir) / f"{stamp}-{task.name}-agent"
     suffix = 1
@@ -1365,7 +696,9 @@ def run_autonomous_derivation(
         )
         if not force and projection == last_written_reports:
             return
-        if _write_markdown_reports(result, accepted_children, rendered):
+        markdown_succeeded = _write_markdown_reports(result, accepted_children, rendered)
+        shareable_succeeded = _write_shareable_reports(result, accepted_children)
+        if markdown_succeeded and shareable_succeeded:
             last_written_reports = projection
 
     def publish(candidate: dict) -> None:
@@ -1499,13 +832,37 @@ def run_autonomous_derivation(
             "planning",
             message="Derivation agent is interpreting the problem.",
         )
-        hard = conventions_from_prompt(task.derivation_prompt)
+        profile = load_profile(task)
+        if profile is None:
+            try:
+                profile = classify_profile(task.derivation_prompt)
+            except PlanError:
+                profile = TheoryProfile(
+                    task_id="unclassified",
+                    particles=(),
+                    external_gauge_bosons=(),
+                    loop_order=0,
+                    gauge_group="unknown",
+                    output_target="unknown",
+                )
+        state["profile"] = profile.to_dict()
+        plan_system = assemble("plan", profile)
+        derive_system = assemble("derive", profile)
+        audit_system = assemble("audit", profile)
+        scalar_profile = "scalar_1loop" in profile.modules
+        hard = conventions_from_prompt(task.derivation_prompt) if scalar_profile else None
         state["hard_constraints"] = hard.as_dict() if hard is not None else {}
-        plan_request = task.derivation_prompt
+        state["notation_contract"] = build_notation_contract(profile, state["hard_constraints"])
+        result.notation_contract = state["notation_contract"]
+        (run_dir / "profile.json").write_text(
+            json.dumps(profile.to_dict(), indent=2), encoding="utf-8"
+        )
+        log.emit("profile.ready", "planning", profile=profile.to_dict())
+        plan_request = _planner_message(task.derivation_prompt, profile)
         for plan_round in range(2):
             plan_text = _complete(
                 derivation_llm,
-                PLAN_SYSTEM,
+                plan_system,
                 [{"role": "user", "text": plan_request}],
                 _token_handler(log, "planning", "derivation"),
             )
@@ -1522,7 +879,8 @@ def run_autonomous_derivation(
             ) = _plan_overview(plan_text)
             proposed = lagrangian_sign_from_text(result.lagrangian)
             if (
-                hard is None
+                not scalar_profile
+                or hard is None
                 or proposed is None
                 or proposed == hard.lagrangian_sign
                 or plan_round
@@ -1536,16 +894,21 @@ def run_autonomous_derivation(
                 "not substitute a stability requirement the problem did not ask for."
             )
             log.emit("plan.convention_conflict", "planning", message=conflict)
-            plan_request = task.derivation_prompt + "\n\nBinding correction: " + conflict
+            plan_request = _planner_message(
+                task.derivation_prompt + "\n\nBinding correction: " + conflict,
+                profile,
+            )
         state["interpretation"] = result.interpretation
         state["lagrangian"] = result.lagrangian
         state["strategy"] = result.strategy
         state["assumptions"] = list(result.assumptions)
-        first_goal = steps[0].substeps[0].goal
-        if not re.search(r"lagrangian|action|\bL\s*=", first_goal, re.IGNORECASE):
+        first_step = steps[0]
+        if not _step_establishes_lagrangian(first_step):
+            first_goals = [first_step.goal]
+            first_goals.extend(child.goal for child in first_step.substeps)
             raise PlanError(
                 "first plan step must establish and justify the Lagrangian "
-                f"(first substep goal was: {first_goal[:160]!r})"
+                f"(step/substep goals were: {' | '.join(first_goals)[:160]!r})"
             )
         state["steps"] = steps
         nodes = _step_nodes(steps)
@@ -1573,156 +936,146 @@ def run_autonomous_derivation(
                 if status not in ("accepted", "blocked")
             ]
             if not unfinished:
-                if task.name == "phi4_dim4":
-                    content = (
-                        result.accepted_steps[-1]["content"] if result.accepted_steps else ""
+                last_content = result.accepted_steps[-1]["content"] if result.accepted_steps else ""
+                log.emit("verification.started", "verifying")
+                verification = run_checks(
+                    profile,
+                    last_content,
+                    _ledger_from_accepted(state),
+                    contract=state["notation_contract"],
+                    prompt=task.derivation_prompt,
+                    hard_constraints=state.get("hard_constraints", {}),
+                )
+                candidate = deepcopy(state)
+                candidate["verification"] = verification
+                if not verification["available"]:
+                    candidate["verification"]["message"] = (
+                        "No task-specific deterministic reference verifier is configured; "
+                        "only the independent AI audit completed."
                     )
-                    log.emit("verification.started", "verifying")
-                    report = verify_final_answer(content)
-                    checks = report.to_dict()
-                    verification = {
-                        "available": True,
-                        "passed": report.passed,
-                        "kind": "deterministic",
-                        "checks": checks,
-                    }
-                    candidate = deepcopy(state)
-                    candidate["verification"] = verification
-                    if report.passed:
-                        if candidate["attempts"]:
-                            last_attempt = max(
-                                (
-                                    index
-                                    for index, item in enumerate(candidate["attempts"])
-                                    if item.status == "accepted"
-                                ),
-                                default=None,
-                            )
-                            if last_attempt is not None:
-                                candidate["attempts"][last_attempt].deterministic_checks = checks
-                        last_content = (
-                            result.accepted_steps[-1]["content"] if result.accepted_steps else ""
-                        )
-                        matches = _FINAL_BLOCK.findall(last_content)
-                        candidate["final_amplitude"] = matches[-1] if matches else last_content
-                        publish(candidate)
-                        log.emit("verification.finished", "verifying", passed=True, checks=checks)
-                        break
-                    nodes_now, by_key_now, deps_now = graph(candidate)
-                    final_owners = [
-                        item["key"]
-                        for item in nodes_now
-                        if _FINAL_BLOCK.search(
-                            candidate["accepted"].get(item["key"], {}).get("content", "")
-                        )
-                    ]
-                    failed_key = final_owners[-1] if final_owners else nodes_now[-1]["key"]
-                    failed_node = by_key_now[failed_key]
-                    attempt_index = next(
+                    candidate["final_amplitude"] = _final_answer_text(
+                        last_content, profile.final_keys
+                    )
+                    publish(candidate)
+                    break
+
+                accepted_attempt = max(
+                    (
                         index
-                        for index in range(len(candidate["attempts"]) - 1, -1, -1)
-                        if candidate["attempts"][index].step_id == failed_node["step_id"]
-                        and candidate["attempts"][index].substep_id == failed_node["substep_id"]
+                        for index, item in enumerate(candidate["attempts"])
+                        if item.status == "accepted"
+                    ),
+                    default=None,
+                )
+                if verification["passed"]:
+                    if accepted_attempt is not None:
+                        candidate["attempts"][accepted_attempt].deterministic_checks = verification
+                    candidate["final_amplitude"] = _final_answer_text(
+                        last_content, profile.final_keys
                     )
-                    failed_attempt = candidate["attempts"][attempt_index]
-                    failed_attempt.status = "deterministic_rejection"
-                    failed_attempt.deterministic_checks = checks
-                    diagnostic = failed_check_feedback(report)
-                    invariant_checks = verify_invariants(
-                        parsed_expressions(content),
-                        conventions_from_prompt(task.derivation_prompt),
+                    publish(candidate)
+                    log.emit(
+                        "verification.finished",
+                        "verifying",
+                        passed=True,
+                        checks=verification["checks"],
                     )
-                    checks["invariants"] = invariant_checks
-                    failed_invariants = [c for c in invariant_checks if not c["passed"]]
-                    if failed_invariants:
-                        diagnostic += "\n\nInvariant / convention violations:\n" + "\n".join(
-                            f"- {c['name']}: {c['message']}" for c in failed_invariants
-                        )
-                    diagnostic += (
-                        "\n\nQuantities implicated: "
-                        + ", ".join(sorted({
-                            CHECK_QUANTITY.get(name, name)
-                            for name in report.failed_names
-                        }))
+                    break
+
+                nodes_now, by_key_now, deps_now = graph(candidate)
+                final_owners = [
+                    item["key"]
+                    for item in nodes_now
+                    if item["key"] in candidate["accepted"]
+                    and (
+                        _FINAL_BLOCK.search(candidate["accepted"][item["key"]]["content"])
+                        or set(
+                            extract_final_expr(candidate["accepted"][item["key"]]["content"])
+                        ).intersection(profile.final_keys)
                     )
-                    affected = {failed_key}
-                    changed = True
-                    while changed:
-                        changed = False
-                        for item in nodes_now:
-                            if item["key"] not in affected and any(
-                                dependency in affected for dependency in deps_now[item["key"]]
-                            ):
-                                affected.add(item["key"])
-                                changed = True
-                    ordered_affected = [
-                        item["key"] for item in nodes_now if item["key"] in affected
-                    ]
-                    exhausted = [
-                        item
-                        for item in ordered_affected
-                        if candidate["retry_counts"].get(item, 0) >= retry_limit(by_key_now[item])
-                    ]
-                    if exhausted:
-                        for item in ordered_affected:
-                            row = candidate["accepted"].get(item, {})
-                            if row.get("proposal"):
-                                candidate.setdefault("last_proposals", {})[item] = row["proposal"]
-                            candidate.setdefault("det_checks", {})[item] = checks["checks"]
-                            candidate["accepted"].pop(item, None)
-                            candidate["node_statuses"][item] = "pending"
-                        _exhaust_node(candidate, failed_key, nodes_now, deps_now, diagnostic)
-                        publish(candidate)
-                        log.emit("verification.finished", "verifying", passed=False, checks=checks)
-                        break
+                ]
+                failed_key = final_owners[-1] if final_owners else nodes_now[-1]["key"]
+                failed_node = by_key_now[failed_key]
+                attempt_index = next(
+                    index
+                    for index in range(len(candidate["attempts"]) - 1, -1, -1)
+                    if candidate["attempts"][index].step_id == failed_node["step_id"]
+                    and candidate["attempts"][index].substep_id == failed_node["substep_id"]
+                )
+                failed_attempt = candidate["attempts"][attempt_index]
+                failed_attempt.status = "deterministic_rejection"
+                failed_attempt.deterministic_checks = verification
+                diagnostic = _check_failure_feedback(verification)
+                affected = {failed_key}
+                changed = True
+                while changed:
+                    changed = False
+                    for item in nodes_now:
+                        if item["key"] not in affected and any(
+                            dependency in affected for dependency in deps_now[item["key"]]
+                        ):
+                            affected.add(item["key"])
+                            changed = True
+                ordered_affected = [item["key"] for item in nodes_now if item["key"] in affected]
+                exhausted = [
+                    item
+                    for item in ordered_affected
+                    if candidate["retry_counts"].get(item, 0) >= retry_limit(by_key_now[item])
+                ]
+                if exhausted:
                     for item in ordered_affected:
                         row = candidate["accepted"].get(item, {})
                         if row.get("proposal"):
                             candidate.setdefault("last_proposals", {})[item] = row["proposal"]
-                        candidate.setdefault("det_checks", {})[item] = checks["checks"]
+                        candidate.setdefault("det_checks", {})[item] = verification["checks"]
                         candidate["accepted"].pop(item, None)
                         candidate["node_statuses"][item] = "pending"
-                        candidate["retry_counts"][item] = candidate["retry_counts"].get(item, 0) + 1
-                        candidate["feedback"][item] = diagnostic
-                    candidate["queue"] = [failed_key] + [
-                        item for item in candidate["queue"] if item not in affected
-                    ]
-                    candidate["verification"] = verification
-                    invalidated = [
-                        _display_node_key(item, candidate["steps"]) for item in ordered_affected
-                    ]
-                    candidate["backtracking"].append(
-                        Backtrack(
-                            _display_node_key(failed_key, candidate["steps"]),
-                            invalidated,
-                            diagnostic,
-                        )
-                    )
+                    _exhaust_node(candidate, failed_key, nodes_now, deps_now, diagnostic)
                     publish(candidate)
-                    log.emit("verification.finished", "verifying", passed=False, checks=checks)
                     log.emit(
-                        "backtracking.started",
-                        "revising",
-                        target_step_id=_display_node_key(failed_key, candidate["steps"]),
-                        invalidated_steps=invalidated,
-                        diagnostic=diagnostic,
+                        "verification.finished",
+                        "verifying",
+                        passed=False,
+                        checks=verification["checks"],
                     )
-                    continue
-                candidate = deepcopy(state)
-                candidate["verification"] = {
-                    "available": False,
-                    "passed": None,
-                    "kind": "not_configured_for_task",
-                    "message": (
-                        "No task-specific deterministic reference verifier is configured; "
-                        "only the independent AI audit completed."
-                    ),
-                }
-                last_content = result.accepted_steps[-1]["content"] if result.accepted_steps else ""
-                matches = _FINAL_BLOCK.findall(last_content)
-                candidate["final_amplitude"] = matches[-1] if matches else last_content
+                    break
+                for item in ordered_affected:
+                    row = candidate["accepted"].get(item, {})
+                    if row.get("proposal"):
+                        candidate.setdefault("last_proposals", {})[item] = row["proposal"]
+                    candidate.setdefault("det_checks", {})[item] = verification["checks"]
+                    candidate["accepted"].pop(item, None)
+                    candidate["node_statuses"][item] = "pending"
+                    candidate["retry_counts"][item] = candidate["retry_counts"].get(item, 0) + 1
+                    candidate["feedback"][item] = diagnostic
+                candidate["queue"] = [failed_key] + [
+                    item for item in candidate["queue"] if item not in affected
+                ]
+                invalidated = [
+                    _display_node_key(item, candidate["steps"]) for item in ordered_affected
+                ]
+                candidate["backtracking"].append(
+                    Backtrack(
+                        _display_node_key(failed_key, candidate["steps"]),
+                        invalidated,
+                        diagnostic,
+                    )
+                )
                 publish(candidate)
-                break
+                log.emit(
+                    "verification.finished",
+                    "verifying",
+                    passed=False,
+                    checks=verification["checks"],
+                )
+                log.emit(
+                    "backtracking.started",
+                    "revising",
+                    target_step_id=_display_node_key(failed_key, candidate["steps"]),
+                    invalidated_steps=invalidated,
+                    diagnostic=diagnostic,
+                )
+                continue
             if not state["queue"]:
                 candidate = deepcopy(state)
                 candidate["status"] = "failed"
@@ -1760,6 +1113,7 @@ def run_autonomous_derivation(
                 + 1
             )
             dependency_rows = accepted_context(node, state)
+            first_node = nodes[0]["key"]
             prompt = {
                 "problem_context": {
                     "interpretation": result.interpretation,
@@ -1775,25 +1129,47 @@ def run_autonomous_derivation(
                 },
                 "accepted_dependencies": dependency_rows,
                 "notation_contract": result.notation_contract,
-                "original_problem": task.derivation_prompt,
                 "hard_constraints": state.get("hard_constraints", {}),
             }
-            first_node = nodes[0]["key"]
+            if key == first_node:
+                prompt["original_problem"] = task.derivation_prompt
             last_node = nodes[-1]["key"]
-            if key == last_node:
-                prompt["safe_syntax"] = safe_syntax_spec()
+            markov = profile.output_target in {
+                "spin_avg_M2",
+                "renormalized_1loop",
+                "vacuum_polarization",
+                "form_factors",
+            }
             feedback = state["feedback"].get(key, "")
+            revision = None
             if feedback:
-                prompt["revision_mode"] = {
+                ledger = state["ledgers"].get(key, IssueLedger())
+                revision = {
                     "previous_proposal": state.get("last_proposals", {}).get(key, ""),
-                    "blocking_issues": [
-                        issue.text
-                        for issue in state["ledgers"].get(key, IssueLedger()).open_issues()
-                    ],
-                    "open_issue_ids": sorted(result.open_issues.get(key, {})),
+                    "blocking_issues": [issue.text for issue in ledger.open_issues()],
+                    "open_issue_ids": sorted(issue.harness_id for issue in ledger.open_issues()),
                     "deterministic_checks": state.get("det_checks", {}).get(key, []),
                     "diagnostic": feedback,
                 }
+            if markov:
+                ancestors_for_node = ancestors(key, dependency_map)
+                dep_keys = [item["key"] for item in nodes if item["key"] in ancestors_for_node]
+                ledger_rows = _ledger_from_accepted(state).for_deps(dep_keys)
+                prompt = markovian_prompt(
+                    profile,
+                    result.notation_contract,
+                    ledger_rows,
+                    node,
+                    step.goal,
+                    child.goal,
+                    revision=revision,
+                    is_last=key == last_node,
+                )
+                dependency_rows = []
+            elif feedback:
+                prompt["revision_mode"] = revision
+            if key == last_node and not markov:
+                prompt["safe_syntax"] = safe_syntax_spec()
             event_ids = {"step_id": node["step_id"]}
             if node["substep_id"] is not None:
                 event_ids["substep_id"] = node["substep_id"]
@@ -1808,7 +1184,7 @@ def run_autonomous_derivation(
             try:
                 proposal = _complete(
                     derivation_llm,
-                    DERIVATION_SYSTEM,
+                    derive_system,
                     [{"role": "user", "text": json.dumps(prompt, ensure_ascii=False)}],
                     _token_handler(
                         log,
@@ -1868,7 +1244,9 @@ def run_autonomous_derivation(
             publish(candidate)
             attempt_index = len(state["attempts"]) - 1
             hygiene = _hygiene_problem(proposal, key == last_node)
-            if not hygiene and key == last_node:
+            if not hygiene:
+                hygiene = _final_expr_problem(proposal, profile)
+            if not hygiene and key == last_node and "phi4_reference" in profile.checker_ids:
                 lint_problems = lint_final_block(proposal)
                 if lint_problems:
                     hygiene = (
@@ -1876,11 +1254,58 @@ def run_autonomous_derivation(
                         "not be re-derived unless a check says so:\n"
                         + "\n".join(f"- {item}" for item in lint_problems)
                     )
+            elif not hygiene and key == last_node and "structural" in profile.checker_ids:
+                context = CheckContext(
+                    profile,
+                    proposal,
+                    _ledger_from_accepted(state),
+                    result.notation_contract,
+                    task.derivation_prompt,
+                    state.get("hard_constraints", {}),
+                )
+                structural = get_checkers(("structural",))[0]
+                structural_results = structural(_final_expression_values(proposal), context)
+                failed = [check for check in structural_results if not check.passed]
+                if failed:
+                    hygiene = "Final expressions failed structural checks:\n" + "\n".join(
+                        f"- {check.name}: {check.message}" for check in failed
+                    )
+            step_checker_ids = tuple(
+                dict.fromkeys(
+                    (
+                        *profile.substep_checkers.get(node["substep_id"] or "", ()),
+                        *profile.substep_checkers.get(node["step_id"], ()),
+                    )
+                )
+            )
+            if not hygiene and step_checker_ids:
+                temporary_ledger = _ledger_from_accepted(state)
+                temporary_ledger.add_from(key, proposal)
+                step_profile = replace(profile, checker_ids=step_checker_ids)
+                step_verification = run_checks(
+                    step_profile,
+                    proposal,
+                    temporary_ledger,
+                    contract=result.notation_contract,
+                    prompt=task.derivation_prompt,
+                    hard_constraints=state.get("hard_constraints", {}),
+                )
+                attempt = deepcopy(state["attempts"][attempt_index])
+                attempt.deterministic_checks = step_verification
+                candidate = deepcopy(state)
+                candidate["attempts"][attempt_index] = attempt
+                publish(candidate)
+                if not step_verification["passed"]:
+                    hygiene = _check_failure_feedback(step_verification)
             if hygiene:
                 attempt = deepcopy(state["attempts"][attempt_index])
                 attempt.verdict = "HYGIENE"
                 attempt.diagnostic = hygiene
-                attempt.status = "hygiene_rejected"
+                attempt.status = (
+                    "deterministic_rejection"
+                    if attempt.deterministic_checks is not None
+                    else "hygiene_rejected"
+                )
                 candidate = deepcopy(state)
                 candidate["attempts"][attempt_index] = attempt
                 candidate["node_statuses"][key] = "rejected"
@@ -1894,7 +1319,11 @@ def run_autonomous_derivation(
                         **event_ids,
                         attempt=attempt_number,
                         diagnostic=hygiene,
-                        audit_verdict="HYGIENE",
+                        audit_verdict=(
+                            "DETERMINISTIC"
+                            if attempt.deterministic_checks is not None
+                            else "HYGIENE"
+                        ),
                     )
                     break
                 candidate["retry_counts"][key] = candidate["retry_counts"].get(key, 0) + 1
@@ -1907,38 +1336,51 @@ def run_autonomous_derivation(
                     **event_ids,
                     attempt=attempt_number,
                     diagnostic=hygiene,
-                    audit_verdict="HYGIENE",
+                    audit_verdict=(
+                        "DETERMINISTIC" if attempt.deterministic_checks is not None else "HYGIENE"
+                    ),
                 )
                 continue
 
             log.emit("step.awaiting_audit", "awaiting_audit", **event_ids)
-            audit_prompt = {
-                "plan": result.plan,
-                "problem_context": prompt["problem_context"],
-                "planner_lagrangian": result.lagrangian,
-                "current_step": {
-                    **prompt["current_step"],
+            previous_blocking_issues = [
+                {
+                    "id": issue.harness_id,
+                    "status": issue.status,
+                    "open_rounds": issue.open_rounds,
+                    "text": issue.text,
+                }
+                for issue in state["ledgers"].get(key, IssueLedger()).issues.values()
+            ]
+            instruction = (
+                "Audit only; do not solve. Output the line-based format from the system "
+                "prompt. PREVIOUS must cover every previous blocking issue id."
+            )
+            if markov:
+                audit_prompt = {
+                    **prompt,
                     "proposal": proposal,
-                },
-                "accepted_checkpoints": dependency_rows,
-                "notation_contract": result.notation_contract,
-                "previous_blocking_issues": [
-                    {
-                        "id": issue.harness_id,
-                        "status": issue.status,
-                        "open_rounds": issue.open_rounds,
-                        "text": issue.text,
-                    }
-                    for issue in state["ledgers"].get(key, IssueLedger()).issues.values()
-                ],
-                "instruction": (
-                    "Audit only; do not solve. Output the line-based format from the system "
-                    "prompt. PREVIOUS must cover every previous blocking issue id."
-                ),
-            }
-            audit_prompt["original_problem"] = task.derivation_prompt
-            audit_prompt["hard_constraints"] = state.get("hard_constraints", {})
-            if key == last_node:
+                    "previous_blocking_issues": previous_blocking_issues,
+                    "instruction": instruction,
+                }
+            else:
+                audit_prompt = {
+                    "plan": result.plan,
+                    "problem_context": prompt["problem_context"],
+                    "planner_lagrangian": result.lagrangian,
+                    "current_step": {
+                        **prompt["current_step"],
+                        "proposal": proposal,
+                    },
+                    "accepted_checkpoints": dependency_rows,
+                    "notation_contract": result.notation_contract,
+                    "previous_blocking_issues": previous_blocking_issues,
+                    "instruction": instruction,
+                }
+                if key == first_node:
+                    audit_prompt["original_problem"] = task.derivation_prompt
+                audit_prompt["hard_constraints"] = state.get("hard_constraints", {})
+            if key == last_node and not markov:
                 audit_prompt["safe_syntax"] = safe_syntax_spec()
             raw_audits = []
             chosen = None
@@ -1948,13 +1390,15 @@ def run_autonomous_derivation(
                 if audit_index:
                     audit_prompt["instruction"] = (
                         "Re-audit the exact same proposal. The previous response was contradictory "
-                        "or unparseable. Return the required format without contradictory metadata."
+                        "or unparseable. Return the required format without contradictory "
+                        "metadata. "
+                        f"Validation diagnostic: {target_diagnostic}"
                     )
                 audit_parts = []
                 try:
                     audit_response = _complete(
                         audit_llm,
-                        AUDIT_SYSTEM,
+                        audit_system,
                         [{"role": "user", "text": json.dumps(audit_prompt, ensure_ascii=False)}],
                         _token_handler(
                             log,
@@ -1978,6 +1422,16 @@ def run_autonomous_derivation(
                 raw_audits.append(audit_response)
                 parsed = _audit_payload(audit_response, key)
                 decision = decide(parsed)
+                audit_validation_error = ""
+                if parsed.verdict == "ACCEPT":
+                    open_issues = state["ledgers"].get(key, IssueLedger())
+                    unresolved = open_issues.unresolved_acceptance_ids(parsed.previous)
+                    if unresolved:
+                        decision = "CONTRADICTORY"
+                        audit_validation_error = (
+                            "ACCEPT did not mark every open blocking issue RESOLVED: "
+                            + ", ".join(unresolved)
+                        )
                 target_kind, target_error = authorized_target(parsed, parsed.verdict, node, state)
                 if decision != "CONTRADICTORY" and target_kind != "invalid":
                     if parsed.insert_substep and target_kind != "current":
@@ -2001,7 +1455,8 @@ def run_autonomous_derivation(
                     chosen_target = target_kind
                     break
                 target_diagnostic = (
-                    target_error
+                    audit_validation_error
+                    or target_error
                     or "; ".join(parsed.format_errors)
                     or ("Audit response was contradictory or malformed.")
                 )
@@ -2062,14 +1517,15 @@ def run_autonomous_derivation(
                     and candidate["replans_used"] < max_replans
                     and candidate["retry_counts"].get(key, 0) < retry_limit(node)
                 ):
-                    replan_prompt = (
+                    replan_prompt = _planner_message(
                         task.derivation_prompt
                         + "\n\nAudit-established corrections: "
-                        + (diagnostic or "The current plan needs revision.")
+                        + (diagnostic or "The current plan needs revision."),
+                        profile,
                     )
                     new_plan_text = _complete(
                         derivation_llm,
-                        PLAN_SYSTEM,
+                        plan_system,
                         [{"role": "user", "text": replan_prompt}],
                         _token_handler(log, "planning", "derivation"),
                     )
@@ -2078,11 +1534,8 @@ def run_autonomous_derivation(
                     publish(plan_candidate)
                     candidate = deepcopy(state)
                     new_steps = parse_plan(new_plan_text)
-                    new_first_goal = new_steps[0].substeps[0].goal
-                    if not re.search(r"lagrangian|action|\bL\s*=", new_first_goal, re.IGNORECASE):
-                        raise PlanError(
-                            "first plan substep must establish and justify the Lagrangian"
-                        )
+                    if not _step_establishes_lagrangian(new_steps[0]):
+                        raise PlanError("first plan step must establish and justify the Lagrangian")
                     old_steps = candidate["steps"]
                     old_nodes = _step_nodes(old_steps)
                     old_keys = {item["key"] for item in old_nodes}
@@ -2362,7 +1815,7 @@ def run_autonomous_derivation(
             }
             candidate["feedback"].pop(key, None)
             candidate["node_statuses"][key] = "accepted"
-            if node["key"] == nodes[0]["key"]:
+            if node["key"] == nodes[0]["key"] and not candidate["notation_contract"]:
                 blocks = _CHECKPOINT_BLOCK.findall(proposal)
                 candidate["notation_contract"] = (
                     blocks[-1].strip() if blocks else proposal.strip()[:800]

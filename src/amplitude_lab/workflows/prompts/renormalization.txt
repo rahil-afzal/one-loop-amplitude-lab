@@ -1,0 +1,8 @@
+[plan]
+Separate bare loop terms, counterterms, external-leg residues where applicable, and the final renormalized Laurent coefficients.
+
+[derive]
+Compute the bare amplitude and the counterterms in the locked scheme. For scattering amplitudes include LSZ wave-function residues Z2 and Z3 where applicable. Show explicit UV cancellation as FINAL_EXPR pairs *_bare_pole1 + *_ct_pole1 = 0, then state the renormalized finite result. Keep UV and infrared poles distinguished when both occur.
+
+[audit]
+Verify the bare/counterterm pole cancellation, scheme, and required LSZ terms. Reject a finite result that hides an uncancelled UV pole or merges UV and infrared singularities.

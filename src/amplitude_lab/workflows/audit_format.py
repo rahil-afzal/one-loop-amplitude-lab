@@ -141,20 +141,19 @@ class IssueLedger:
     def add_blocking(self, items: list[str], attempt: int) -> list[Issue]:
         """Open blocking items. Reuse a harness id only if that issue is still OPEN.
 
-        The auditor's claimed id is never trusted for a new issue, and is stripped
-        from the stored text so PREVIOUS round-trips against harness ids only.
+        The auditor's claimed id is never trusted for a new issue. Keep the original
+        text for diagnostics; PREVIOUS matching uses the separate harness id.
         """
         opened = []
         for item in items:
-            head, separator, rest = item.partition("|")
+            head = item.partition("|")[0]
             claimed_id = head.strip().upper()
-            body = (rest.strip() if separator else item) or item
             issue = self.issues.get(claimed_id)
             if issue is not None and issue.status == "OPEN":
-                issue.text = body
+                issue.text = item
             else:
                 self._counter += 1
-                issue = Issue(f"B{self._counter}", body, attempt)
+                issue = Issue(f"B{self._counter}", item, attempt)
                 self.issues[issue.harness_id] = issue
             opened.append(issue)
         return opened
@@ -183,6 +182,19 @@ class IssueLedger:
         for harness_id in unmentioned:
             self.issues[harness_id].open_rounds += 1
         return unmentioned
+
+    def unresolved_acceptance_ids(
+        self, previous: list[tuple[str, str, str]]
+    ) -> list[str]:
+        """Return open harness ids not explicitly marked RESOLVED in PREVIOUS."""
+        statuses: dict[str, set[str]] = {}
+        for issue_id, status, _evidence in previous:
+            statuses.setdefault(issue_id.strip().upper(), set()).add(status.upper())
+        return sorted(
+            issue.harness_id
+            for issue in self.open_issues()
+            if statuses.get(issue.harness_id) != {"RESOLVED"}
+        )
 
     def close_all(self) -> None:
         for issue in self.issues.values():

@@ -10,7 +10,8 @@ from dataclasses import dataclass
 
 import sympy as sp
 
-c4, s, t, u, mu2 = sp.symbols("c4 s t u mu2")
+c4, s, t, u = sp.symbols("c4 s t u", complex=True)
+mu2 = sp.Symbol("mu2", positive=True)
 
 
 @dataclass(frozen=True)

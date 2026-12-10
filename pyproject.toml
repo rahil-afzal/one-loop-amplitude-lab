@@ -24,7 +24,7 @@ version = { attr = "amplitude_lab.__version__" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-amplitude_lab = ["py.typed", "tasks/*/*"]
+amplitude_lab = ["py.typed", "tasks/*/*", "workflows/prompts/*.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

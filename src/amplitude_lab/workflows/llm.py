@@ -44,7 +44,7 @@ class ScriptedLLM:
 def _redact(text, secret):
     if secret:
         text = text.replace(secret, "<REDACTED>")
-    return text[:500]
+    return text[:2000]
 
 
 def _load_dotenv():
@@ -143,6 +143,8 @@ class OpenAICompatibleLLM:
         if use_dotenv:
             _load_dotenv()
         prefix = role.upper()
+        if role == "audit":
+            temperature = 0.0
         api_key = os.environ.get(f"{prefix}_API_KEY") or os.environ.get("OPENAI_API_KEY")
         model = os.environ.get(f"{prefix}_MODEL") or default_model
         base_url = os.environ.get(f"{prefix}_BASE_URL") or os.environ.get(

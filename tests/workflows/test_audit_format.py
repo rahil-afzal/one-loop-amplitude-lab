@@ -83,6 +83,19 @@ def test_accept_closes_all_open_items():
     assert ledger.open_issues() == []
 
 
+def test_acceptance_requires_each_open_harness_id_resolved():
+    ledger = IssueLedger()
+    issue = ledger.add_blocking(["L1 | eq. (1) | wrong sign | fix"], attempt=1)[0]
+    assert issue.harness_id == "B1"
+    assert issue.text.startswith("L1")
+    assert ledger.unresolved_acceptance_ids([]) == ["B1"]
+    assert ledger.unresolved_acceptance_ids([("B1", "OPEN", "still wrong")]) == ["B1"]
+    assert ledger.unresolved_acceptance_ids([("B1", "RESOLVED", "corrected")]) == []
+    assert ledger.unresolved_acceptance_ids(
+        [("B1", "OPEN", "still wrong"), ("B1", "RESOLVED", "corrected")]
+    ) == ["B1"]
+
+
 def test_insert_substep_is_typed_and_duplicate_metadata_is_contradictory():
     parsed = parse_audit(
         "VERDICT: REJECT\nBLOCKING: missing | omitted factor | derive it\n"

@@ -48,6 +48,29 @@ def test_derive_help_is_offline(capsys):
         main(["derive", "--task", "phi4_dim4", "--help"])
     assert exc.value.code == 0
     assert "--jsonl-events" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as exc:
+        main(["derive", "--help"])
+    assert exc.value.code == 0
+    assert "--output-dir" in capsys.readouterr().out
+
+
+def test_derive_defaults_to_repository_runs_folder(monkeypatch):
+    from types import SimpleNamespace
+
+    import amplitude_lab.cli as cli
+
+    captured = {}
+    monkeypatch.setattr(cli, "role_llm_from_env", lambda *_args, **_kwargs: object())
+
+    def fake_run(_task, *_llms, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(status="completed_verified", run_dir="")
+
+    monkeypatch.setattr(cli, "run_autonomous_derivation", fake_run)
+
+    assert main(["derive", "--task", "phi4_dim4", "--jsonl-events"]) == 0
+    assert captured["runs_dir"] == cli.DEFAULT_RUNS_DIR
+    assert cli.DEFAULT_RUNS_DIR == cli.Path(cli.__file__).resolve().parents[2] / "runs"
 
 
 def test_verify_valid_and_invalid_saved_responses(tmp_path):
@@ -98,13 +121,7 @@ def test_derive_cli_runs_scripted_offline_workflow(monkeypatch, tmp_path, capsys
         "beta_c4 = -3*c4**2/(16*pi**2)\n"
         "```"
     )
-    audit = json.dumps(
-        {
-            "verdict": "ACCEPT",
-            "target_step_id": "final",
-            "diagnostic": "The derivation is consistent.",
-        }
-    )
+    audit = "VERDICT: ACCEPT\nPREVIOUS: none\nBLOCKING: none\nMINOR: none\nINVALIDATE: none\n"
     derivation = ScriptedLLM([plan, good])
     auditor = ScriptedLLM([audit])
     monkeypatch.setattr(
@@ -118,7 +135,7 @@ def test_derive_cli_runs_scripted_offline_workflow(monkeypatch, tmp_path, capsys
             "derive",
             "--task",
             "phi4_dim4",
-            "--runs-dir",
+            "--output-dir",
             str(tmp_path),
             "--jsonl-events",
         ]
@@ -127,3 +144,86 @@ def test_derive_cli_runs_scripted_offline_workflow(monkeypatch, tmp_path, capsys
     assert derivation.calls
     assert auditor.calls
     assert '"type":' in capsys.readouterr().out
+    run_dirs = [path for path in tmp_path.iterdir() if path.is_dir()]
+    assert len(run_dirs) == 1
+    run_dir = run_dirs[0]
+    html = (run_dir / "report.html").read_text(encoding="utf-8")
+    markdown = (run_dir / "derivation.md").read_text(encoding="utf-8")
+    run_data = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    assert "cdn.jsdelivr.net/npm/katex" in html
+    assert "cdn.jsdelivr.net/npm/marked" in html
+    assert "Print / Save as PDF" in html
+    assert "Show Audit History" in html
+    assert "A_loop =" in markdown
+    accepted_attempts = [row for row in run_data["attempts"] if row["status"] == "accepted"]
+    assert accepted_attempts and all("proposal" not in row for row in accepted_attempts)
+    assert "content" in run_data["accepted_steps"][0]
+
+
+def test_report_markdown_sanitizes_math_tables_and_headings():
+    from amplitude_lab.workflows.reporting import _normalize_step_markdown
+
+    text = (
+        "# Heading\n"
+        "| variable | expression |\n"
+        "|---|---|\n"
+        "| $a|b$ | $x_1*y$ |\n"
+        "$$x_1|y$$\n"
+        "- item\n"
+        "  $$\n"
+        "  x_2\n"
+        "  $$"
+    )
+    normalized = _normalize_step_markdown(text)
+    assert "### Heading" in normalized
+    assert "$a\\mid b$" in normalized
+    assert "$x_1*y$" in normalized
+    assert "$$\nx_1|y\n$$" in normalized
+    assert "\n$$\nx_2\n$$" in normalized
+
+
+def test_html_audit_content_is_escaped_in_pre_not_rendered_as_markdown():
+    from types import SimpleNamespace
+
+    from amplitude_lab.workflows.autonomous import StepAttempt
+    from amplitude_lab.workflows.reporting import _html_report
+
+    result = SimpleNamespace(
+        task="safe",
+        status="completed_verified",
+        derivation_model="d",
+        audit_model="a",
+        plan=[
+            {
+                "id": "final",
+                "goal": r"derive the kinetic term $\tfrac12(\partial\phi)^2$",
+                "depends_on": [],
+                "substeps": [],
+            }
+        ],
+        accepted_steps=[
+            {"step_id": "final", "goal": "derive", "content": "Accepted $x_1$", "attempt": 2}
+        ],
+        attempts=[
+            StepAttempt(
+                "final",
+                1,
+                "<script>alert(1)</script>",
+                "REJECT",
+                "<img src=x onerror=alert(1)>",
+                "rejected",
+                "VERDICT: REJECT\n<script>alert(2)</script>",
+            ),
+            StepAttempt("final", 2, "accepted text", "ACCEPT", "", "accepted", "OK"),
+        ],
+        verification={},
+        final_amplitude="",
+    )
+    rendered = _html_report(result, {"final": {"content": "Accepted $x_1$"}})
+    assert "<pre>&lt;script&gt;alert(1)&lt;/script&gt;</pre>" in rendered
+    assert "&lt;img src=x onerror=alert(1)&gt;" in rendered
+    assert "<script>alert(1)</script>" not in rendered
+    assert rendered.count("Accepted $x_1$") == 1
+    assert 'data-heading="final"' in rendered
+    assert 'data-toc-label="final"' in rendered
+    assert 'renderMarkdown(step.id + ": " + step.goal, heading, true)' in rendered

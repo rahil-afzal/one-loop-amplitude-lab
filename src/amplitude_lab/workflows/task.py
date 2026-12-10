@@ -9,6 +9,7 @@ from pathlib import Path
 class Task:
     name: str
     derivation_prompt: str
+    profile_path: Path | None = None
 
     @classmethod
     def load(cls, name_or_path: str | Path = "phi4_dim4") -> Task:
@@ -20,7 +21,9 @@ class Task:
         derivation_file = folder / "derivation.md"
         if not derivation_file.is_file():
             raise FileNotFoundError(f"task folder {folder} has no derivation.md")
+        profile_file = folder / "profile.json"
         return cls(
             name=folder.name,
             derivation_prompt=derivation_file.read_text(encoding="utf-8"),
+            profile_path=profile_file if profile_file.is_file() else None,
         )

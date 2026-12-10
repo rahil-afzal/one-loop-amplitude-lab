@@ -1,0 +1,8 @@
+[plan]
+Identify the loop order, external kinematics, regulator, causal prescription, and subtraction scheme before computing. Plan an explicit Laurent expansion in d=4-2*eps and define each scalar coefficient that will appear in FINAL_EXPR.
+
+[derive]
+Use d = 4 - 2*eps and loop measure mu^(2*eps) integral d^d l/(2*pi)^d with the MSbar factor (4*pi)^eps exp(-eps*gamma_E), unless the locked contract specifies another scheme. Keep the +i0 prescription in every propagator and use principal-branch logs such as log(-q2/mu2) or log((m2-x*(1-x)*q2-i0)/mu2). Expand only after tensor reduction. Emit separate FINAL_EXPR keys ending in _pole2, _pole1, and _fin; do not put symbolic 1/eps in numeric FINAL_EXPR values.
+
+[audit]
+Check that d=4-2*eps, the loop measure, the stated subtraction scheme, and +i0 branch are used consistently. Reject premature epsilon expansion, missing pole/finite separation, or a changed convention.

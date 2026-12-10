@@ -1,0 +1,14 @@
+{
+  "task_id": "qed_ee_mumu",
+  "particles": ["e-", "e+", "mu-", "mu+"],
+  "external_gauge_bosons": [],
+  "loop_order": 0,
+  "gauge_group": "U(1)",
+  "output_target": "spin_avg_M2",
+  "masses": {"e": "m", "mu": "M"},
+  "final_keys": ["M2_avg"],
+  "checker_ids": ["structural", "qed_tree"],
+  "mandelstam_sum": "2*m**2+2*M**2",
+  "crossing": "t<->u",
+  "canonical_substeps": ["lagrangian", "feyn_rules", "amp_s", "conj_amp", "spin_sum_traces", "trace_e", "trace_mu", "contract", "to_mandelstam", "final"]
+}

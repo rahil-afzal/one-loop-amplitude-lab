@@ -1,0 +1,6 @@
+﻿[plan]
+The first step must establish the Lagrangian and a short notation contract: define the denominator-only integral, say where mu^{2 eps} and coupling factors live, and fix sign/i conventions for A, Disc and the i0 prescription. Include loop integration, regularization, renormalization and symmetry factors when applicable. Put optical theorem, crossing and mu-independence checks in a late dedicated step. Only the last step produces the `final` block.
+[derive]
+Distinguish the denominator-only integral, propagator factors of i, and the complete diagram with vertices and symmetry factors. Conventions in original_problem and hard_constraints OUTRANK the planner and every accepted checkpoint; if one contradicts them, follow original_problem and say so in one line. Emit a `final` block only if the task says this is the last step.
+[audit]
+A proposal that redefines a stated convention (interaction sign, renamed symbol, amplitude or scheme convention) is BLOCKING even if internally consistent. Vacuum-stability preference is MINOR at most. A deterministic sign opposite to the reference is a convention violation. A wrong factor of i or power of mu is BLOCKING.

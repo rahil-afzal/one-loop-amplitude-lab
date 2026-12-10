@@ -1,0 +1,6 @@
+[plan]
+External gauge bosons are present. Include a ward_check substep before any spin-sum or trace substep: replace eps by k in the amplitude and show k_mu M^mu = 0. Only after it passes may the polarization sum be replaced by -g_mu_nu.
+[derive]
+In the ward_check substep replace eps_mu(k) by k_mu in the full amplitude (all diagrams together) and show the sum vanishes using on-shell conditions. For one-loop profiles, emit the actual contracted expression as `FINAL_EXPR: WARD_EXPR = <contracted expression>` before simplifying it; do not hardcode this expression to zero. State the resulting identity as WARD = 0 and emit `FINAL_EXPR: WARD = 0` when dependent steps need the accepted identity. Use the polarization sum -g_mu_nu only after this check is accepted.
+[audit]
+If the Ward identity is not shown, or leaves a nonzero remainder, or the -g_mu_nu polarization sum is used before it, that is BLOCKING.

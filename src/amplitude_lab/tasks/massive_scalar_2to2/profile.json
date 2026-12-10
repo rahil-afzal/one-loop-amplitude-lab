@@ -1,0 +1,20 @@
+{
+  "task_id": "massive_scalar_2to2",
+  "particles": ["phi", "phi", "phi", "phi"],
+  "external_gauge_bosons": [],
+  "loop_order": 1,
+  "gauge_group": "none",
+  "output_target": "amplitude_A",
+  "masses": {
+    "external_mass_squared": [1, 1, 1, 1],
+    "m": "1"
+  },
+  "final_keys": ["A_tree", "A_loop", "beta_g"],
+  "checker_ids": ["structural", "one_loop_invariants"],
+  "mandelstam_sum": "4*m**2",
+  "crossing": "all_stu",
+  "mass_dimension": 0,
+  "allowed_symbols": ["g", "m", "s", "t", "u", "mu2", "pi", "I"],
+  "cut_threshold": "2*m",
+  "identical_final_factor": 2
+}

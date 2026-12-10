@@ -1,18 +1,22 @@
 import json
 from pathlib import Path
 
+import pytest
+
 import amplitude_lab.workflows.autonomous as autonomous
+import amplitude_lab.workflows.reporting as reporting
+from amplitude_lab.workflows.audit_format import decide, parse_audit
 from amplitude_lab.workflows.autonomous import (
     AUDIT_SYSTEM,
     DERIVATION_SYSTEM,
     PlanError,
-    _audit_response,
     _format_audit_response,
     _plan_overview,
     parse_plan,
     run_autonomous_derivation,
 )
 from amplitude_lab.workflows.llm import LLMError, ScriptedLLM
+from amplitude_lab.workflows.profile import TheoryProfile, build_notation_contract
 from amplitude_lab.workflows.task import Task
 
 GOOD = (
@@ -72,8 +76,21 @@ def nested_plan(*rows):
     )
 
 
-def audit(verdict="ACCEPT", target="final", diagnostic="The equations are consistent."):
-    return json.dumps({"verdict": verdict, "target_step_id": target, "diagnostic": diagnostic})
+def audit(
+    verdict="ACCEPT",
+    target="final",
+    diagnostic="The equations are consistent.",
+    previous=None,
+):
+    if previous is None:
+        previous = "B1: RESOLVED: corrected" if verdict == "ACCEPT" else "none"
+    lines = [f"VERDICT: {verdict}", f"PREVIOUS: {previous}"]
+    if verdict == "REJECT":
+        lines.append(f"BLOCKING: {diagnostic}")
+    else:
+        lines.append("BLOCKING: none")
+    lines.extend(["MINOR: none", f"INVALIDATE: {target}"])
+    return "\n".join(lines) + "\n"
 
 
 def execute(tmp_path, derivation_replies, audit_replies, retries=3, on_event=None):
@@ -85,6 +102,20 @@ def execute(tmp_path, derivation_replies, audit_replies, retries=3, on_event=Non
         max_step_retries=retries,
         on_event=on_event,
     )
+
+
+def _unconfigured_profile_task(tmp_path):
+    profile_path = tmp_path / "profile.json"
+    profile = TheoryProfile(
+        "audit_resolution",
+        ("scalar",),
+        (),
+        0,
+        "none",
+        "other",
+    )
+    profile_path.write_text(json.dumps(profile.to_dict()), encoding="utf-8")
+    return Task("audit_resolution", "Derive a simple expression.", profile_path)
 
 
 def test_plan_requires_a_valid_dependency_order():
@@ -363,6 +394,87 @@ def test_parent_target_from_nested_audit_retries_parent_prerequisite(tmp_path):
     ]
 
 
+def test_vacuum_polarization_substep_checks_retry_before_audit(tmp_path):
+    task = Task.load("qed_vacpop_dim4")
+    derivation = ScriptedLLM(
+        [
+            nested_plan(
+                (
+                    "derive",
+                    "Establish the Lagrangian and derive the renormalized vacuum polarization",
+                    [],
+                    [
+                        {"id": "lagrangian", "goal": "Establish and justify the Lagrangian"},
+                        {
+                            "id": "ward_check",
+                            "goal": (
+                                "Contract the photon two-point tensor and verify the Ward identity"
+                            ),
+                            "depends_on": ["lagrangian"],
+                        },
+                        {
+                            "id": "counterterms",
+                            "goal": "Cancel the bare ultraviolet pole with its counterterm",
+                            "depends_on": ["ward_check"],
+                        },
+                        {
+                            "id": "final",
+                            "goal": "State the renormalized finite result and required limits",
+                            "depends_on": ["counterterms"],
+                        },
+                    ],
+                )
+            ),
+            (
+                "The QED Lagrangian and vertex follow from the stated covariant derivative.\n"
+                "FINAL_EXPR: lagrangian_marker = e**2"
+            ),
+            "FINAL_EXPR: WARD_EXPR = q2",
+            "FINAL_EXPR: WARD_EXPR = q2-q2\nFINAL_EXPR: WARD = 0",
+            "FINAL_EXPR: Pi_bare_pole1 = e**2\nFINAL_EXPR: Pi_ct_pole1 = 0",
+            "FINAL_EXPR: Pi_bare_pole1 = e**2\nFINAL_EXPR: Pi_ct_pole1 = -e**2",
+            (
+                "FINAL_EXPR: Pi_pole = e**2/(12*pi**2)\n"
+                "FINAL_EXPR: Pi_massless = e**2/(12*pi**2)*log(-q2/mu2)\n"
+                "FINAL_EXPR: Pi_imag = e**2/(12*pi)*(1+2*m2/q2)*sqrt(1-4*m2/q2)\n"
+                "FINAL_EXPR: beta_e = e**3/(12*pi**2)\n"
+                "```final\n"
+                "Pi_pole = e**2/(12*pi**2)\n"
+                "Pi_massless = e**2/(12*pi**2)*log(-q2/mu2)\n"
+                "Pi_imag = e**2/(12*pi)*(1+2*m2/q2)*sqrt(1-4*m2/q2)\n"
+                "beta_e = e**3/(12*pi**2)\n"
+                "```"
+            ),
+        ]
+    )
+    auditor = ScriptedLLM([audit("ACCEPT", "derive") for _ in range(4)])
+
+    result = run_autonomous_derivation(task, derivation, auditor, runs_dir=tmp_path)
+
+    assert result.status == "completed_verified"
+    assert len(derivation.calls) == 7
+    assert len(auditor.calls) == 4
+    local_rejections = [
+        attempt for attempt in result.attempts if attempt.status == "deterministic_rejection"
+    ]
+    assert [attempt.substep_id for attempt in local_rejections] == [
+        "ward_check",
+        "counterterms",
+    ]
+    assert all(attempt.deterministic_checks["passed"] is False for attempt in local_rejections)
+    assert result.verification["passed"] is True
+    assert any(
+        check["name"] == "qed_vacpop_optical" and check["passed"]
+        for check in result.verification["checks"]
+    )
+    assert any(
+        check["name"] == "one_loop_optical" and check["status"] == "skipped"
+        for check in result.verification["checks"]
+    )
+    assert "DIMREG" in result.notation_contract
+    assert "LAURENT_KEYS" in result.notation_contract
+
+
 def test_repeated_open_issue_does_not_trigger_plan_replacement(tmp_path):
     task = Task("local_only_retry", "Derive a simple expression.")
     derivation = ScriptedLLM(
@@ -510,8 +622,9 @@ def test_failed_transition_snapshot_keeps_last_committed_graph(monkeypatch, tmp_
 
     def fail_acceptance_replace(source, destination):
         nonlocal replace_count
-        replace_count += 1
-        if replace_count == 6:
+        if Path(destination).name == "checkpoints.json":
+            replace_count += 1
+        if Path(destination).name == "checkpoints.json" and replace_count == 6:
             raise OSError("injected checkpoint transition replace failure")
         return real_replace(source, destination)
 
@@ -588,10 +701,10 @@ def test_audit_prompt_and_response_use_scoped_text_format():
         "MINOR: none\n"
         "INVALIDATE: current\n"
     )
-    verdict, target, diagnostic = _audit_response(response, {"current"}, "current")
-    assert verdict == "REJECT"
-    assert target == "current"
-    assert "sign conflicts with convention" in diagnostic
+    parsed = parse_audit(response)
+    assert decide(parsed) == "REJECT"
+    assert parsed.invalidate == "current"
+    assert "sign conflicts with convention" in parsed.blocking[0]
 
 
 def test_audit_text_format_rejects_acceptance_with_blocking_issue():
@@ -602,9 +715,7 @@ def test_audit_text_format_rejects_acceptance_with_blocking_issue():
         "MINOR: none\n"
         "INVALIDATE: none\n"
     )
-    verdict, target, _ = _audit_response(response, {"current"}, "current")
-    assert verdict == "UNCERTAIN"
-    assert target == "current"
+    assert decide(parse_audit(response)) == "CONTRADICTORY"
 
 
 def test_plan_requires_agent_defined_lagrangian():
@@ -637,17 +748,219 @@ def test_first_plan_step_accepts_action_phrasing(tmp_path):
     assert "first plan step must establish" not in (result.error or "")
 
 
-def test_inconsistent_audit_target_cannot_accept_a_step():
-    from amplitude_lab.workflows.autonomous import _audit_response
-
-    verdict, target, diagnostic = _audit_response(
-        audit("ACCEPT", "earlier"),
-        {"earlier", "current"},
-        "current",
+def test_nested_first_plan_step_can_establish_lagrangian_across_substeps(tmp_path):
+    task = Task("nested_lagrangian", "Derive a simple scalar expression.")
+    derivation = ScriptedLLM(
+        [
+            nested_plan(
+                (
+                    "theory",
+                    "Establish and justify the theory's Lagrangian",
+                    [],
+                    [
+                        {"id": "fields", "goal": "State the field content and kinetic term"},
+                        {
+                            "id": "interaction",
+                            "goal": "Determine the interaction and complete Lagrangian",
+                            "depends_on": ["fields"],
+                        },
+                    ],
+                ),
+                (
+                    "final",
+                    "Derive the requested result",
+                    ["theory"],
+                    [{"id": "answer", "goal": "Derive the final expression"}],
+                ),
+            ),
+            "One real scalar with a canonical kinetic term.",
+            "The complete Lagrangian is the kinetic term plus the stated interaction.",
+            GOOD,
+        ]
     )
-    assert verdict == "UNCERTAIN"
-    assert target == "current"
-    assert "re-derive" in diagnostic
+    auditor = ScriptedLLM(
+        [audit("ACCEPT", "theory"), audit("ACCEPT", "theory"), audit("ACCEPT", "final")]
+    )
+
+    result = run_autonomous_derivation(task, derivation, auditor, runs_dir=tmp_path)
+
+    assert result.status == "completed_unverified"
+
+
+@pytest.mark.parametrize(
+    ("task_name", "expression"),
+    [
+        ("qed_compton", "-2*e**4*(s/u+u/s)"),
+        ("qed_ee_mumu", "e**4*(t**2+u**2)/s**2"),
+    ],
+)
+def test_qed_profiles_complete_markovian_workflow(tmp_path, task_name, expression):
+    task = Task.load(task_name)
+    profile = autonomous.load_profile(task)
+    assert profile is not None
+    children = []
+    previous = []
+    for substep in profile.canonical_substeps:
+        children.append(
+            {
+                "id": substep,
+                "goal": (
+                    "Establish the QED Lagrangian"
+                    if substep == "lagrangian"
+                    else f"Derive {substep}"
+                ),
+                "depends_on": list(previous),
+            }
+        )
+        previous = [substep]
+    plan_text = nested_plan(
+        (
+            "qed_derivation",
+            "Establish and justify the Lagrangian, then derive the requested QED quantity",
+            [],
+            children,
+        )
+    )
+    derivation_replies = [plan_text]
+    for substep in profile.canonical_substeps:
+        if substep == "lagrangian":
+            derivation_replies.append(
+                "QED Lagrangian established.\n"
+                "FINAL_EXPR: SETUP = 1\n"
+                "```checkpoint\nagent checkpoint; retain the harness contract\n```"
+            )
+        elif substep == "ward_check":
+            derivation_replies.append(
+                "Replacing the polarization by its momentum gives zero.\n"
+                "WARD = 0\nFINAL_EXPR: WARD = 0"
+            )
+        elif substep == "final":
+            derivation_replies.append(f"FINAL_EXPR: M2_avg = {expression}")
+        else:
+            derivation_replies.append(f"Derived {substep}.\nFINAL_EXPR: AUX_{substep} = 1")
+    auditor = ScriptedLLM([audit("ACCEPT", "current") for _ in profile.canonical_substeps])
+    derivation = ScriptedLLM(derivation_replies)
+
+    result = autonomous.run_autonomous_derivation(task, derivation, auditor, runs_dir=tmp_path)
+
+    assert result.status == "completed_verified", result.error
+    assert result.verification["passed"] is True
+    checks = result.verification["checks"]
+    assert any(check["name"] == "positivity" and check["passed"] for check in checks)
+    assert any(check["name"] == "crossing" and check["passed"] for check in checks)
+    assert all(substep in derivation.calls[0][0]["text"] for substep in profile.canonical_substeps)
+    audit_payload = json.loads(auditor.calls[0][0]["text"])
+    assert "problem_context" not in audit_payload
+    assert result.notation_contract == build_notation_contract(profile)
+    assert json.loads(derivation.calls[2][0]["text"])["contract"] == result.notation_contract
+    if task_name == "qed_compton":
+        final_prompt = json.loads(derivation.calls[-1][0]["text"])
+        assert any(row["key"] == "WARD" and row["rhs"] == "0" for row in final_prompt["ledger"])
+        assert any(check["name"] == "ward_zero" and check["passed"] for check in checks)
+
+
+@pytest.mark.parametrize(
+    "previous",
+    ["none", "B1: OPEN: issue remains unresolved"],
+)
+def test_accept_with_open_blocking_issue_is_reaudited(tmp_path, previous):
+    task = _unconfigured_profile_task(tmp_path)
+    plan_text = nested_plan(
+        (
+            "derivation",
+            "Establish the Lagrangian and derive the result",
+            [],
+            [
+                {"id": "lagrangian", "goal": "Establish the Lagrangian"},
+                {"id": "result", "goal": "Derive the result", "depends_on": ["lagrangian"]},
+            ],
+        )
+    )
+    invalid_accept = (
+        f"VERDICT: ACCEPT\nPREVIOUS: {previous}\nBLOCKING: none\nMINOR: none\nINVALIDATE: current\n"
+    )
+    resolved_accept = (
+        "VERDICT: ACCEPT\n"
+        "PREVIOUS: B1: RESOLVED: corrected\n"
+        "PREVIOUS: B2: RESOLVED: validation issue corrected\n"
+        "BLOCKING: none\nMINOR: none\nINVALIDATE: current\n"
+    )
+    derivation = ScriptedLLM(
+        [
+            plan_text,
+            "The Lagrangian.",
+            "Initial result.",
+            "Revision after the contradictory audits.",
+            "Final corrected result.",
+        ]
+    )
+    auditor = ScriptedLLM(
+        [
+            audit("ACCEPT", "current"),
+            audit("REJECT", "current", "Missing a required factor."),
+            invalid_accept,
+            invalid_accept,
+            invalid_accept,
+            resolved_accept,
+        ]
+    )
+
+    result = autonomous.run_autonomous_derivation(
+        task, derivation, auditor, runs_dir=tmp_path, max_step_retries=2
+    )
+
+    assert result.status == "completed_unverified", result.error
+    assert len(auditor.calls) == 6
+    repeated = [json.loads(call[0]["text"]) for call in auditor.calls[2:5]]
+    assert len({item["current_step"]["proposal"] for item in repeated}) == 1
+    assert all("B1" in item["instruction"] for item in repeated[1:])
+
+
+def test_workflow_preserves_configured_llm_timeout(tmp_path):
+    class TimedScriptedLLM(ScriptedLLM):
+        def __init__(self, replies):
+            super().__init__(replies)
+            self.timeout = 300.0
+
+        def describe(self):
+            return {"name": self.name, "timeout": self.timeout}
+
+    task = _unconfigured_profile_task(tmp_path)
+    derivation = TimedScriptedLLM(
+        [plan(("final", "Establish the Lagrangian and derive the result", [])), "Result."]
+    )
+    auditor = TimedScriptedLLM([audit("ACCEPT", "current")])
+
+    result = autonomous.run_autonomous_derivation(task, derivation, auditor, runs_dir=tmp_path)
+
+    metadata = json.loads((Path(result.run_dir) / "meta.json").read_text())
+    assert result.status == "completed_unverified"
+    assert metadata["derivation_client"]["timeout"] == 300.0
+    assert metadata["audit_client"]["timeout"] == 300.0
+
+
+def test_json_audit_is_a_format_error_not_an_accept():
+    parsed = autonomous._audit_payload('{"verdict":"ACCEPT"}', "rules.main")
+    assert decide(parsed) == "CONTRADICTORY"
+    assert parsed.format_errors
+
+
+def test_actually_is_not_a_retraction_but_wait_is():
+    assert autonomous._hygiene_problem("Actually, the trace vanishes here.", False) == ""
+    assert autonomous._hygiene_problem("Wait, the sign is wrong.", False)
+    assert autonomous._hygiene_problem("Let me redo this.", False)
+
+
+def test_dead_legacy_audit_parsers_are_removed():
+    for name in (
+        "_audit_response",
+        "_structured_audit_response",
+        "_issue_ids",
+        "_ledger_update",
+        "_descendants",
+        "_ancestors",
+    ):
+        assert not hasattr(autonomous, name), name
 
 
 def test_audit_json_is_rendered_as_readable_markdown():
@@ -683,6 +996,11 @@ def test_success_streams_and_saves_audited_deterministic_result(tmp_path):
 
     assert result.status == "completed_verified"
     assert result.verification["passed"] is True
+    assert result.verification["kind"] == "deterministic"
+    assert any(
+        check["name"] == "tree_convention" and check["passed"]
+        for check in result.verification["checks"]
+    )
     assert result.interpretation.startswith("The task requests")
     assert result.lagrangian.startswith("$\\mathcal{L}")
     assert result.strategy.startswith("Derive rules")
@@ -701,7 +1019,7 @@ def test_success_streams_and_saves_audited_deterministic_result(tmp_path):
     assert "All external particles are on shell." in report
     assert "Attempts and audit history" in report
     assert "Deterministic verification" in report
-    assert "**Verdict:** ACCEPT" in report
+    assert "VERDICT: ACCEPT" in report
     assert "```json" not in report
     response = (saved / "response.md").read_text()
     assert "## Proposed Lagrangian and conventions" in response
@@ -896,28 +1214,33 @@ def test_deterministic_rejection_recomputes_descendants_only(monkeypatch, tmp_pa
     auditor = ScriptedLLM([audit("ACCEPT", "rules") for _ in range(6)])
     reports = iter(
         [
-            {"passed": False, "failed_names": ["loop_value"]},
-            {"passed": True, "failed_names": []},
+            {
+                "available": True,
+                "passed": False,
+                "kind": "deterministic",
+                "checks": [
+                    {
+                        "name": "loop_value",
+                        "passed": False,
+                        "message": "A_loop did not match the reference.",
+                        "quantity": "A_loop",
+                    }
+                ],
+            },
+            {"available": True, "passed": True, "kind": "deterministic", "checks": []},
         ]
     )
-
-    class VerificationReport:
-        def __init__(self, value):
-            self.passed = value["passed"]
-            self.failed_names = value["failed_names"]
-
-        def to_dict(self):
-            return {"passed": self.passed, "checks": []}
 
     monkeypatch.setattr(
         autonomous,
         "_hygiene_problem",
         lambda _proposal, _is_last_step: "",
     )
+    monkeypatch.setattr(autonomous, "lint_final_block", lambda _proposal: [])
     monkeypatch.setattr(
         autonomous,
-        "verify_final_answer",
-        lambda _content: VerificationReport(next(reports)),
+        "run_checks",
+        lambda *_args, **_kwargs: next(reports),
     )
 
     result = run_autonomous_derivation(
@@ -1268,7 +1591,7 @@ def test_report_write_failure_is_isolated_and_retried_at_finalization(
     monkeypatch, caplog, tmp_path
 ):
     task = Task("report_write_failure", "Derive a simple expression.")
-    original_write_text = Path.write_text
+    original_atomic_write = reporting._atomic_write
     original_writer = autonomous._write_markdown_reports
     report_writes = []
     checkpoint_observations = []
@@ -1277,7 +1600,7 @@ def test_report_write_failure_is_isolated_and_retried_at_finalization(
     failed_write_position = None
     failed_once = False
 
-    def flaky_write_text(path, data, *args, **kwargs):
+    def flaky_atomic_write(path, data):
         nonlocal failed_once, failed_write_position
         if path.name in ("result.md", "steps.md", "response.md"):
             report_writes.append(path.name)
@@ -1291,9 +1614,9 @@ def test_report_write_failure_is_isolated_and_retried_at_finalization(
                 checkpoint = path.parent / "checkpoints.json"
                 checkpoint_at_failure.append(checkpoint.read_bytes())
                 raise OSError("injected Markdown write failure")
-        return original_write_text(path, data, *args, **kwargs)
+        return original_atomic_write(path, data)
 
-    monkeypatch.setattr(Path, "write_text", flaky_write_text)
+    monkeypatch.setattr(reporting, "_atomic_write", flaky_atomic_write)
 
     def observe_writer(result, accepted_children=None, rendered=None):
         run_dir = Path(result.run_dir)

@@ -1,0 +1,18 @@
+{
+  "task_id": "phi4_dim4",
+  "particles": ["phi", "phi", "phi", "phi"],
+  "external_gauge_bosons": [],
+  "loop_order": 1,
+  "gauge_group": "none",
+  "output_target": "amplitude_A",
+  "masses": {"external_mass_squared": [0, 0, 0, 0]},
+  "final_keys": ["A_tree", "A_loop", "beta_c4"],
+  "checker_ids": ["structural", "one_loop_invariants", "phi4_reference"],
+  "mandelstam_sum": "0",
+  "crossing": "all_stu",
+  "mass_dimension": 0,
+  "allowed_symbols": ["c4", "s", "t", "u", "mu2", "pi"],
+  "cut_threshold": "0",
+  "identical_final_factor": 2,
+  "canonical_substeps": []
+}

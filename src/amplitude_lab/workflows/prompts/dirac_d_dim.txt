@@ -1,0 +1,8 @@
+[plan]
+Identify all Dirac traces and contractions that must remain d-dimensional until after pole multiplication.
+
+[derive]
+Use {gamma^mu,gamma^nu}=2g^{mu nu}, gamma^mu gamma_mu=d, gamma^mu pslash gamma_mu=(2-d)pslash, and Tr[1]=4 in CDR. Keep d=4-2*eps in contractions through multiplication by every 1/eps pole. Never set d=4 early; retain the resulting finite rational terms.
+
+[audit]
+Verify the stated d-dimensional identities and trace normalization. Reject any contraction set to four dimensions before its epsilon pole has been multiplied out.

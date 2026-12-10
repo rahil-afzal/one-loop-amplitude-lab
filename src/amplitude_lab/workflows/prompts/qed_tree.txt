@@ -1,0 +1,6 @@
+﻿[plan]
+Tree-level QED in 4D. Use the canonical substeps; one deliverable per substep. Reuse crossing for the u-channel instead of re-deriving it. Contract gamma matrices in 4D before taking traces. Keep the interference term in its own substep. Only the last substep gives the spin-averaged |M|^2 in s, t, u and masses.
+[derive]
+Obey the notation contract exactly: metric, spin sums, averaging factor, momentum labels, Mandelstam sum. Simplify on-shell numerators first, e.g. (pslash+m) gamma^mu u(p) = 2 p^mu u(p) - gamma^mu (pslash-m) u(p) = 2 p^mu u(p). Contract repeated gamma^a ... gamma_a (4D) before any trace. Reuse an earlier result by crossing when told to. Convert dot products with the Mandelstam variables only in the to_mandelstam substep. Leave no p_i.p_j in the final answer. End with `FINAL_EXPR: name = expr` lines in plain Python arithmetic (**, explicit *, no LaTeX).
+[audit]
+Check against the notation contract: sign of the metric, spin-sum sign for u and v, the averaging factor, and the relation s+t+u = sum of masses squared. A crossing step that re-derives instead of substituting, a trace taken before gamma contraction, or a wrong averaging factor is BLOCKING.

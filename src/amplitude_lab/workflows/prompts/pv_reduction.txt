@@ -1,0 +1,8 @@
+[plan]
+List loop-momentum numerator ranks and the scalar master integrals or symmetric Feynman-parameter shifts needed to reduce them.
+
+[derive]
+Reduce each loop numerator (ell^mu, ell^mu ell^nu, and higher ranks) onto Passarino-Veltman scalar masters A0, B0, C0, D0, or shift the loop momentum after Feynman parametrization and use rotationally invariant tensor integrals. Use A0(m2), B0(p2,m12,m22), C0(p12,p22,p32,m12,m22,m32), and D0(s,t,p12,p22,p32,p42,m12,m22,m32,m42); an optional trailing mu2 argument overrides the locked scale. Preserve exact d dependence and the causal +i0 prescription until the Laurent expansion.
+
+[audit]
+Check that every loop-momentum tensor is reduced before epsilon expansion, that Gram determinants are handled without an unjustified division, and that scalar masters use the locked normalization.

@@ -1,0 +1,36 @@
+{
+  "task_id": "qed_vacpop_dim4",
+  "particles": ["gamma", "gamma"],
+  "external_gauge_bosons": ["gamma"],
+  "loop_order": 1,
+  "gauge_group": "U(1)",
+  "output_target": "vacuum_polarization",
+  "masses": {"f": "m2"},
+  "final_keys": ["Pi_pole", "Pi_massless", "Pi_imag", "beta_e"],
+  "checker_ids": ["structural", "one_loop_invariants", "qed_vacpop_optical"],
+  "mandelstam_sum": "0",
+  "crossing": "none",
+  "canonical_substeps": [
+    "lagrangian",
+    "feyn_rules",
+    "fermion_loop",
+    "dirac_trace",
+    "ward_check",
+    "feynman_parameter",
+    "counterterms",
+    "renormalized_integral",
+    "unitarity",
+    "massless_limit",
+    "rg_check",
+    "final"
+  ],
+  "regularization": "CDR",
+  "renormalization_scheme": "MSbar",
+  "mass_dimension": 0,
+  "allowed_symbols": ["e", "q2", "m2", "mu2"],
+  "cut_threshold": "2*sqrt(m2)",
+  "substep_checkers": {
+    "ward_check": ["one_loop_ward"],
+    "counterterms": ["one_loop_uv_cancel"]
+  }
+}

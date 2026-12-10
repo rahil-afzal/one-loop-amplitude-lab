@@ -19,6 +19,8 @@ from .workflows.llm import (
 from .workflows.task import Task
 from .workflows.verification import verify_final_answer
 
+DEFAULT_RUNS_DIR = Path(__file__).resolve().parents[2] / "runs"
+
 
 def cmd_task(args):
     try:
@@ -83,12 +85,14 @@ def cmd_derive(args):
         task,
         derivation_llm,
         audit_llm,
-        runs_dir=args.runs_dir,
+        runs_dir=args.output_dir or args.runs_dir or DEFAULT_RUNS_DIR,
         max_step_retries=max_retries,
         on_event=show_event,
     )
     if not args.jsonl_events:
         print(f"\nDerivation workflow {result.status}.")
+        print(f"HTML report: {Path(result.run_dir) / 'report.html'}")
+        print(f"Markdown derivation: {Path(result.run_dir) / 'derivation.md'}")
         print(f"Report: {Path(result.run_dir) / 'result.md'}")
         print(f"Response: {Path(result.run_dir) / 'response.md'}")
     return 0 if result.status in ("completed_verified", "completed_unverified") else 1
@@ -126,7 +130,19 @@ def main(argv=None):
         default=None,
         help="request timeout; overrides LLM_TIMEOUT_SECONDS",
     )
-    derive.add_argument("--runs-dir", default="runs")
+    derive.add_argument(
+        "--output-dir",
+        default=None,
+        help=(
+            "base directory for run reports "
+            "(default: repository runs folder; overrides --runs-dir)"
+        ),
+    )
+    derive.add_argument(
+        "--runs-dir",
+        default=None,
+        help="legacy alias for the output directory",
+    )
     derive.add_argument(
         "--max-step-retries",
         type=int,
