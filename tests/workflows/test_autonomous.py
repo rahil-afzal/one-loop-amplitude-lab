@@ -129,6 +129,24 @@ def test_plan_requires_a_valid_dependency_order():
         raise AssertionError("forward dependency was accepted")
 
 
+def test_planner_prompt_includes_binding_lagrangian_conventions():
+    profile = TheoryProfile("test", (), (), 0, "none", "other")
+    message = autonomous._planner_message(
+        "Derive the requested result.",
+        profile,
+        {
+            "lagrangian_interaction": "+1 * c4 * phi^4/4!",
+            "vertex_factor": "+1 * I * c4",
+            "A_tree": "c4",
+        },
+    )
+
+    assert "Binding conventions from the original problem" in message
+    assert "+1 * c4 * phi^4/4!" in message
+    assert "+1 * I * c4" in message
+    assert "Tree amplitude: c4" in message
+
+
 def test_nested_plan_validates_child_schema_and_legacy_rows_remain_permissive():
     valid = nested_plan(
         (
@@ -167,6 +185,43 @@ def test_nested_plan_validates_child_schema_and_legacy_rows_remain_permissive():
         assert "earlier substeps" in str(exc)
     else:
         raise AssertionError("a forward child dependency was accepted")
+
+
+def test_invalid_top_level_substep_dependency_retries_the_plan(tmp_path):
+    task = _unconfigured_profile_task(tmp_path)
+    invalid_plan = nested_plan(
+        (
+            "lagrangian",
+            "Establish the Lagrangian",
+            [],
+            [{"id": "fields", "goal": "Establish the field content"}],
+        ),
+        (
+            "result",
+            "Derive the requested result",
+            ["fields"],
+            [{"id": "main", "goal": "Compute the requested result"}],
+        ),
+    )
+    valid_plan = plan(
+        ("lagrangian", "Establish the Lagrangian", []),
+        ("result", "Derive the requested result", ["lagrangian"]),
+    )
+    derivation = ScriptedLLM(
+        [
+            invalid_plan,
+            valid_plan,
+            "Lagrangian checkpoint.",
+            "The requested result is 1.",
+        ]
+    )
+    auditor = ScriptedLLM([audit("ACCEPT", "lagrangian"), audit("ACCEPT", "result")])
+
+    result = run_autonomous_derivation(task, derivation, auditor, runs_dir=tmp_path)
+
+    assert result.status == "completed_unverified"
+    assert len(derivation.calls) == 4
+    assert "Top-level depends_on entries" in derivation.calls[1][0]["text"]
 
 
 def test_rejected_substep_retries_locally_and_consumes_dependencies_once(tmp_path):
@@ -595,6 +650,33 @@ def test_snapshot_replace_failure_stops_before_derivation(monkeypatch, tmp_path)
     assert len(derivation.calls) == 1
     assert not (Path(result.run_dir) / "checkpoints.json").exists()
     assert json.loads((Path(result.run_dir) / "outcome.json").read_text())["status"] == "failed"
+
+
+@pytest.mark.skipif(autonomous.os.name != "nt", reason="Windows replacement locking behavior")
+def test_checkpoint_replace_retries_transient_windows_access_denied(monkeypatch, tmp_path):
+    class WindowsAccessDenied(PermissionError):
+        @property
+        def winerror(self):
+            return 5
+
+    real_replace = autonomous.os.replace
+    replace_count = 0
+
+    def replace_with_transient_lock(source, destination):
+        nonlocal replace_count
+        replace_count += 1
+        if replace_count < 3:
+            raise WindowsAccessDenied("temporary destination lock")
+        real_replace(source, destination)
+
+    monkeypatch.setattr(autonomous.os, "replace", replace_with_transient_lock)
+    monkeypatch.setattr(autonomous.time, "sleep", lambda _seconds: None)
+    checkpoint = tmp_path / "checkpoints.json"
+
+    autonomous._atomic_checkpoint(checkpoint, {"status": "running"})
+
+    assert replace_count == 3
+    assert json.loads(checkpoint.read_text(encoding="utf-8")) == {"status": "running"}
 
 
 def test_failed_transition_snapshot_keeps_last_committed_graph(monkeypatch, tmp_path):

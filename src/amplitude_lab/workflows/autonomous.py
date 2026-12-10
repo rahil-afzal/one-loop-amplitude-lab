@@ -224,7 +224,19 @@ def _step_establishes_lagrangian(step: DerivationStep) -> bool:
     return any(re.search(r"lagrangian|action|\bL\s*=", goal, re.IGNORECASE) for goal in goals)
 
 
-def _planner_message(prompt: str, profile: TheoryProfile) -> str:
+def _planner_message(
+    prompt: str,
+    profile: TheoryProfile,
+    hard_constraints: dict | None = None,
+) -> str:
+    if hard_constraints:
+        prompt += (
+            "\n\nBinding conventions from the original problem (mandatory; do not replace "
+            "with a standard or stability-preferred sign):"
+            f"\n- Lagrangian interaction: {hard_constraints['lagrangian_interaction']}"
+            f"\n- Vertex factor: {hard_constraints['vertex_factor']}"
+            f"\n- Tree amplitude: {hard_constraints['A_tree']}"
+        )
     if not profile.canonical_substeps:
         return prompt
     canonical = "\n".join(f"- {step}" for step in profile.canonical_substeps)
@@ -307,7 +319,16 @@ def _atomic_checkpoint(path: Path, payload: dict) -> None:
             json.dump(payload, handle, indent=2, ensure_ascii=False)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        for attempt in range(6):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError as exc:
+                if os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32, 33):
+                    raise
+                if attempt == 5:
+                    raise
+                time.sleep(0.1 * (2**attempt))
         replaced = True
         if os.name != "nt" and hasattr(os, "O_DIRECTORY"):
             directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -858,7 +879,8 @@ def run_autonomous_derivation(
             json.dumps(profile.to_dict(), indent=2), encoding="utf-8"
         )
         log.emit("profile.ready", "planning", profile=profile.to_dict())
-        plan_request = _planner_message(task.derivation_prompt, profile)
+        planner_constraints = hard.as_dict() if hard is not None else None
+        plan_request = _planner_message(task.derivation_prompt, profile, planner_constraints)
         for plan_round in range(2):
             plan_text = _complete(
                 derivation_llm,
@@ -870,13 +892,35 @@ def run_autonomous_derivation(
             plan_candidate["planner_responses"].append(plan_text)
             publish(plan_candidate)
             (run_dir / "plan_raw.md").write_text(plan_text, encoding="utf-8")
-            steps = parse_plan(plan_text)
-            (
-                result.interpretation,
-                result.lagrangian,
-                result.strategy,
-                result.assumptions,
-            ) = _plan_overview(plan_text)
+            try:
+                steps = parse_plan(plan_text)
+                (
+                    result.interpretation,
+                    result.lagrangian,
+                    result.strategy,
+                    result.assumptions,
+                ) = _plan_overview(plan_text)
+            except PlanError as exc:
+                if plan_round:
+                    raise
+                feedback = (
+                    f"The previous plan failed validation: {exc}\n"
+                    "Reissue the complete JSON plan with corrected dependencies. "
+                    "Top-level depends_on entries must refer only to earlier top-level "
+                    "step IDs; substep IDs are valid only in depends_on of later sibling "
+                    "substeps under the same parent."
+                )
+                plan_request = _planner_message(
+                    task.derivation_prompt + "\n\nPlan validation feedback: " + feedback,
+                    profile,
+                    planner_constraints,
+                )
+                log.emit(
+                    "plan.validation_retry",
+                    "planning",
+                    message=feedback,
+                )
+                continue
             proposed = lagrangian_sign_from_text(result.lagrangian)
             if (
                 not scalar_profile
@@ -897,6 +941,7 @@ def run_autonomous_derivation(
             plan_request = _planner_message(
                 task.derivation_prompt + "\n\nBinding correction: " + conflict,
                 profile,
+                planner_constraints,
             )
         state["interpretation"] = result.interpretation
         state["lagrangian"] = result.lagrangian
@@ -1522,6 +1567,7 @@ def run_autonomous_derivation(
                         + "\n\nAudit-established corrections: "
                         + (diagnostic or "The current plan needs revision."),
                         profile,
+                        planner_constraints,
                     )
                     new_plan_text = _complete(
                         derivation_llm,
