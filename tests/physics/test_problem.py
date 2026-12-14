@@ -1,13 +1,8 @@
 import json
-from pathlib import Path
-
 import pytest
 
 from amplitude_lab.physics import benchmarks
 from amplitude_lab.physics.problem import ProblemSpec
-
-ROOT = Path(__file__).resolve().parents[2]
-
 
 def test_roundtrip():
     p = benchmarks.yhg_dim4()
@@ -47,12 +42,6 @@ def test_unknown_coupling_rejected():
 def test_missing_c4_rejected():
     with pytest.raises(ValueError):
         ProblemSpec.from_dict({"name": "x", "couplings": {"c42": 1.0}})
-
-
-@pytest.mark.parametrize("name", list(benchmarks.BUILTIN))
-def test_json_files_match_builtins(name):
-    from_file = ProblemSpec.from_json(ROOT / "benchmarks" / f"{name}.json")
-    assert from_file == benchmarks.BUILTIN[name]()
 
 
 def test_resolve_errors():

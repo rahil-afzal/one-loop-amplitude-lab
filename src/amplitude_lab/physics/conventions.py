@@ -29,8 +29,6 @@ via c = -lambda)::
 
     beta_c4 = mu dc4/dmu = -3 (c4^2 + c42^2) / (16 pi^2)
 
-Scope limits (see docs/ROADMAP.md): no dim-6/8 operators, no massive propagators,
-no triangles/boxes, no tensor numerators, no UV-pole/counterterm matching.
 """
 
 from __future__ import annotations

@@ -31,6 +31,7 @@ class TheoryProfile:
     substep_checkers: dict[str, tuple[str, ...]] = field(default_factory=dict)
     cut_threshold: str = ""
     identical_final_factor: int = 1
+    conventions: dict = field(default_factory=dict)
 
     @property
     def modules(self) -> tuple[str, ...]:
@@ -83,12 +84,15 @@ class TheoryProfile:
                 },
                 cut_threshold=str(data.get("cut_threshold", "")),
                 identical_final_factor=int(data.get("identical_final_factor", 1)),
+                conventions=dict(data.get("conventions", {})),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise PlanError(f"invalid theory profile: {exc}") from None
 
 
 def select_modules(p: TheoryProfile) -> tuple[str, ...]:
+    if p.output_target == "scalar_eft_amplitudes":
+        return ("scalar_eft_amplitude",)
     if p.loop_order >= 1 and p.gauge_group == "none":
         return ("scalar_1loop",)
     if p.loop_order == 0 and p.gauge_group == "U(1)":
@@ -114,6 +118,33 @@ def load_profile(task) -> TheoryProfile | None:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise PlanError(f"profile.json is not valid JSON: {exc}") from None
+    channel = getattr(task, "channel", None)
+    if data.get("output_target") == "scalar_eft_amplitudes":
+        channel = channel or "both"
+        data["conventions"] = {
+            **data.get("conventions", {}),
+            "selected_channel": channel,
+        }
+        phases = ["eft_basis_and_lagrangian"]
+        if channel in ("both", "A1"):
+            phases.append("one_loop_amplitude_A1")
+        if channel in ("both", "A12"):
+            phases.append("one_loop_amplitude_A12")
+        data["canonical_substeps"] = phases
+        if channel == "A1":
+            data["checker_ids"] = [
+                checker
+                for checker in data.get("checker_ids", [])
+                if checker != "check_crossing_A12"
+            ]
+            data["substep_checkers"].pop("A12_dim8", None)
+        elif channel == "A12":
+            data["checker_ids"] = [
+                checker
+                for checker in data.get("checker_ids", [])
+                if checker != "check_crossing_A1"
+            ]
+            data["substep_checkers"].pop("A1_dim8", None)
     return TheoryProfile.from_dict(data)
 
 
@@ -394,6 +425,8 @@ def build_notation_contract(p: TheoryProfile, hard: dict | None = None) -> str:
         for key in _HARD_KEYS:
             if hard and key in hard:
                 lines[key.upper()] = str(hard[key])
+    if p.conventions:
+        lines.update({str(key).upper(): str(value) for key, value in p.conventions.items()})
     if p.loop_order >= 1 and p.gauge_group in ("U(1)", "SU(N)"):
         msbar = p.renormalization_scheme == "MSbar"
         if msbar:
@@ -424,4 +457,8 @@ def build_notation_contract(p: TheoryProfile, hard: dict | None = None) -> str:
             }
         )
     contract = "\n".join(f"{key}: {lines[key]}" for key in sorted(lines))
-    return contract if p.loop_order >= 1 and p.gauge_group in ("U(1)", "SU(N)") else contract[:900]
+    return (
+        contract
+        if p.conventions or (p.loop_order >= 1 and p.gauge_group in ("U(1)", "SU(N)"))
+        else contract[:900]
+    )

@@ -1,4 +1,4 @@
-"""Built-in benchmark problems (JSON copies live in the repository ``benchmarks/``)."""
+"""Built-in benchmark problems used by the physics verifier and tests."""
 
 from __future__ import annotations
 

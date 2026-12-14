@@ -1,17 +1,19 @@
 import math
 import os
+import time
 
 
 class LLMError(RuntimeError):
-    pass
+    def __init__(self, message, status_code=None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 DEFAULT_OPENAI_BASE_URL = "https://tokens.bd/v1"
 DEFAULT_LLM_TIMEOUT = 180.0
 DEFAULT_OPENAI_MAX_TOKENS = 128000
 DEFAULT_OPENAI_MAX_RETRIES = 2
-DEFAULT_DERIVATION_MODEL = "qwen/qwen-3.7-plus"
-DEFAULT_AUDIT_MODEL = "claude-haiku-5-5"
+DEFAULT_STREAM_RETRIES = 2
 
 
 class ScriptedLLM:
@@ -45,6 +47,57 @@ def _redact(text, secret):
     if secret:
         text = text.replace(secret, "<REDACTED>")
     return text[:2000]
+
+
+def _usage_counts(usage) -> dict:
+    if usage is None:
+        return {}
+    input_tokens = getattr(usage, "prompt_tokens", None)
+    if input_tokens is None:
+        input_tokens = getattr(usage, "input_tokens", None)
+    output_tokens = getattr(usage, "completion_tokens", None)
+    if output_tokens is None:
+        output_tokens = getattr(usage, "output_tokens", None)
+    return {"input_tokens": input_tokens, "output_tokens": output_tokens}
+
+
+def _unsupported_optional_parameter(error: Exception, parameter: str) -> bool:
+    message = str(error).lower()
+    markers = ("invalid", "unsupported", "unknown", "unrecognized", "unexpected", "not support")
+    return parameter.lower() in message or (
+        "param" in message and any(marker in message for marker in markers)
+    )
+
+
+def _is_retryable_provider_error(error: Exception) -> bool:
+    status_code = getattr(error, "status_code", None)
+    if isinstance(status_code, int):
+        return status_code in (408, 409, 429) or status_code >= 500
+
+    retryable_types = {
+        "APIConnectionError",
+        "APITimeoutError",
+        "InternalServerError",
+        "RateLimitError",
+        "ConnectError",
+        "ConnectTimeout",
+        "ReadError",
+        "ReadTimeout",
+        "RemoteProtocolError",
+        "WriteError",
+        "WriteTimeout",
+    }
+    if type(error).__name__ in retryable_types:
+        return True
+
+    message = str(error).lower()
+    return any(
+        phrase in message
+        for phrase in (
+            "upstream stream interrupted",
+            "upstream ai provider encountered an error",
+        )
+    )
 
 
 def _load_dotenv():
@@ -105,6 +158,8 @@ class OpenAICompatibleLLM:
         stream=False,
         max_tokens=DEFAULT_OPENAI_MAX_TOKENS,
         reasoning_effort=None,
+        max_retries=DEFAULT_OPENAI_MAX_RETRIES,
+        stream_retries=DEFAULT_STREAM_RETRIES,
     ):
         if not api_key:
             raise LLMError("OPENAI_API_KEY is not set.")
@@ -120,6 +175,9 @@ class OpenAICompatibleLLM:
         self.stream = stream
         self.max_tokens = max_tokens
         self.reasoning_effort = reasoning_effort
+        self.max_retries = max_retries
+        self.stream_retries = stream_retries
+        self.last_usage = {}
         self.name = f"openai-compatible:{model}"
 
     @classmethod
@@ -134,32 +192,6 @@ class OpenAICompatibleLLM:
             timeout=_timeout_from_env(timeout=timeout),
             stream=_bool_from_env("OPENAI_STREAM"),
             max_tokens=_max_tokens_from_env(),
-        )
-
-    @classmethod
-    def from_role_env(cls, role, default_model, temperature=0.2, timeout=None, use_dotenv=True):
-        if role not in ("derivation", "audit"):
-            raise ValueError(f"Unknown LLM role {role!r}.")
-        if use_dotenv:
-            _load_dotenv()
-        prefix = role.upper()
-        if role == "audit":
-            temperature = 0.0
-        api_key = os.environ.get(f"{prefix}_API_KEY") or os.environ.get("OPENAI_API_KEY")
-        model = os.environ.get(f"{prefix}_MODEL") or default_model
-        base_url = os.environ.get(f"{prefix}_BASE_URL") or os.environ.get(
-            "OPENAI_BASE_URL", DEFAULT_OPENAI_BASE_URL
-        )
-        streaming = _bool_from_env("STREAMING_ENABLED", _bool_from_env("OPENAI_STREAM", True))
-        return cls(
-            api_key,
-            model,
-            base_url=base_url,
-            temperature=temperature,
-            timeout=_timeout_from_env(timeout=timeout),
-            stream=streaming,
-            max_tokens=_max_tokens_from_env(),
-            reasoning_effort=os.environ.get(f"{prefix}_REASONING_EFFORT") or None,
         )
 
     def __repr__(self):
@@ -195,13 +227,12 @@ class OpenAICompatibleLLM:
                 "-e '.[openai-compatible]'."
             ) from None
 
-        finish_reason = None
         try:
             client = OpenAI(
                 api_key=self._key,
                 base_url=self.base_url,
                 timeout=self.timeout,
-                max_retries=DEFAULT_OPENAI_MAX_RETRIES,
+                max_retries=self.max_retries,
             )
             request = {
                 "model": self.model,
@@ -213,69 +244,87 @@ class OpenAICompatibleLLM:
             }
             if self.reasoning_effort:
                 request["reasoning_effort"] = self.reasoning_effort
-            response = client.chat.completions.create(
-                **request,
-            )
-            if self.stream:
+            retry_limit = self.stream_retries if self.stream else 0
+            for attempt in range(retry_limit + 1):
                 content_parts = []
                 finish_reason = None
+                self.last_usage = {}
                 try:
-                    for chunk in response:
-                        choices = getattr(chunk, "choices", None) or []
-                        if not choices:
-                            continue
-                        choice = choices[0]
-                        finish_reason = getattr(choice, "finish_reason", None) or finish_reason
-                        delta = getattr(choice, "delta", None)
-                        content = getattr(delta, "content", None)
-                        if isinstance(content, str):
-                            content_parts.append(content)
-                            on_token(content)
-                        elif isinstance(content, list):
-                            text_parts = [
+                    try:
+                        response = client.chat.completions.create(**request)
+                    except Exception as exc:
+                        if (
+                            getattr(exc, "status_code", None) == 400
+                            and "reasoning_effort" in request
+                            and _unsupported_optional_parameter(exc, "reasoning_effort")
+                        ):
+                            request.pop("reasoning_effort", None)
+                            response = client.chat.completions.create(**request)
+                        else:
+                            raise
+                    if self.stream:
+                        try:
+                            for chunk in response:
+                                usage = getattr(chunk, "usage", None)
+                                if usage is not None:
+                                    self.last_usage = _usage_counts(usage)
+                                choices = getattr(chunk, "choices", None) or []
+                                if not choices:
+                                    continue
+                                choice = choices[0]
+                                finish_reason = (
+                                    getattr(choice, "finish_reason", None) or finish_reason
+                                )
+                                delta = getattr(choice, "delta", None)
+                                chunk_content = getattr(delta, "content", None)
+                                if isinstance(chunk_content, str):
+                                    content_parts.append(chunk_content)
+                                elif isinstance(chunk_content, list):
+                                    content_parts.extend(
+                                        getattr(part, "text", "")
+                                        for part in chunk_content
+                                        if getattr(part, "type", None) == "text"
+                                    )
+                        finally:
+                            close = getattr(response, "close", None)
+                            if callable(close):
+                                close()
+                        content = "".join(content_parts)
+                    else:
+                        self.last_usage = _usage_counts(getattr(response, "usage", None))
+                        choices = getattr(response, "choices", None) or []
+                        choice = choices[0] if choices else None
+                        finish_reason = getattr(choice, "finish_reason", None)
+                        message = getattr(choice, "message", None)
+                        content = getattr(message, "content", None)
+                        if isinstance(content, list):
+                            content = "".join(
                                 getattr(part, "text", "")
                                 for part in content
                                 if getattr(part, "type", None) == "text"
-                            ]
-                            content_parts.extend(text_parts)
-                            for text in text_parts:
-                                on_token(text)
-                finally:
-                    close = getattr(response, "close", None)
-                    if callable(close):
-                        close()
-                content = "".join(content_parts)
-            else:
-                choices = getattr(response, "choices", None) or []
-                choice = choices[0] if choices else None
-                finish_reason = getattr(choice, "finish_reason", None)
-                message = getattr(choice, "message", None)
-                content = getattr(message, "content", None)
-                if isinstance(content, list):
-                    content = "".join(
-                        getattr(part, "text", "")
-                        for part in content
-                        if getattr(part, "type", None) == "text"
-                    )
+                            )
+                except Exception as exc:
+                    if attempt >= retry_limit or not _is_retryable_provider_error(exc):
+                        raise
+                    time.sleep(min(2**attempt, 8))
+                    continue
+                break
         except Exception as exc:
             message = _redact(f"{type(exc).__name__}: {exc}", self._key)
-            if (
-                type(exc).__name__
-                in {
-                    "APIError",
-                    "APIConnectionError",
-                    "APITimeoutError",
-                    "InternalServerError",
-                    "RateLimitError",
-                }
-                or "upstream ai provider encountered an error" in message.lower()
-            ):
+            if self.stream and _is_retryable_provider_error(exc):
                 message += (
-                    " The client retries transient provider errors up to "
-                    f"{DEFAULT_OPENAI_MAX_RETRIES} times. If this persists, check the "
+                    " The harness retried this streaming request up to "
+                    f"{self.stream_retries} additional times. If this persists, check "
+                    "the provider's status, model availability, and configured endpoint, "
+                    "then retry."
+                )
+            elif _is_retryable_provider_error(exc):
+                message += (
+                    " The SDK retries eligible transient request errors up to "
+                    f"{self.max_retries} times. If this persists, check the "
                     "provider's status, model availability, and configured endpoint, then retry."
                 )
-            raise LLMError(message) from None
+            raise LLMError(message, status_code=getattr(exc, "status_code", None)) from None
 
         if finish_reason == "length":
             raise LLMError(
@@ -293,6 +342,9 @@ class OpenAICompatibleLLM:
             )
         if not self.stream:
             on_token(content)
+        else:
+            for token in content_parts:
+                on_token(token)
         return content.strip()
 
 
@@ -306,14 +358,3 @@ def llm_from_env(provider=None, model=None, temperature=0.2, timeout=None, use_d
             model=model, temperature=temperature, timeout=timeout, use_dotenv=False
         )
     raise LLMError(f"Unsupported LLM_PROVIDER {selected!r}; use 'openai-compatible'.")
-
-
-def role_llm_from_env(role, default_model, temperature=0.2, timeout=None, use_dotenv=True):
-    """Create an independently configured OpenAI-compatible derivation or audit client."""
-    return OpenAICompatibleLLM.from_role_env(
-        role=role,
-        default_model=default_model,
-        temperature=temperature,
-        timeout=timeout,
-        use_dotenv=use_dotenv,
-    )

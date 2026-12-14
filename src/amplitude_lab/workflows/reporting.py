@@ -19,11 +19,46 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 _INLINE_MATH = re.compile(r"(?<!\$)\$(?!\$)([^$\n]+)(?<!\$)\$(?!\$)")
 _TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$")
+_STRUCTURED_CHECKPOINT = re.compile(
+    r"```checkpoint\s*\n(.*?)```", re.DOTALL | re.IGNORECASE
+)
+_CHECKPOINT_BLOCK = re.compile(r"```checkpoint\b.*?```", re.DOTALL | re.IGNORECASE)
+
+
+def _readable_step_content(text: str) -> str:
+    source = _CHECKPOINT_BLOCK.sub("", text or "")
+    source = re.sub(
+        r"(?im)^[ \t]*(?:\*\*)?checkpoint(?:\*\*)?:?[ \t]*\r?\n"
+        r"(?:[ \t]*[-*].*(?:\r?\n|$))+",
+        "",
+        source,
+    )
+    source = re.sub(r"(?im)^[ \t]*FINAL_EXPR:.*(?:\r?\n|$)", "", source)
+    source = re.sub(r"\n{3,}", "\n\n", source)
+    return _normalize_step_markdown(source)
+
+
+def _content_and_checkpoint(text: str) -> tuple[str, dict | None]:
+    source = text or ""
+    matches = []
+    checkpoint = None
+    for match in _STRUCTURED_CHECKPOINT.finditer(source):
+        try:
+            value = json.loads(match.group(1))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict):
+            matches.append(match.span())
+            checkpoint = value
+    for start, end in reversed(matches):
+        source = source[:start] + source[end:]
+    return source.strip(), checkpoint
 
 
 def _normalize_step_markdown(text: str) -> str:
     """Normalize LLM markdown structure without parsing or rewriting math contents."""
     source = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    source = source.replace(r"\slashed", r"\not\!")
     lines = source.split("\n")
     normalized = []
     index = 0
@@ -68,7 +103,8 @@ def _normalize_step_markdown(text: str) -> str:
             )
         normalized.append(line)
         index += 1
-    return "\n".join(normalized).strip()
+    normalized_text = "\n".join(normalized).strip()
+    return re.sub(r"\n{3,}", "\n\n", normalized_text)
 
 
 def _stable_id(value: str) -> str:
@@ -121,6 +157,9 @@ def _paper_steps(result: AutonomousResult, accepted_children: dict | None = None
             nodes = [(step_id, step_id, step["goal"])]
         for node_key, _leaf_id, goal in nodes:
             row = accepted[node_key]
+            content, structured_checkpoint = _content_and_checkpoint(
+                row.get("content", "")
+            )
             node_attempts = attempts.get(node_key, [])
             accepted_attempt = next(
                 (item for item in reversed(node_attempts) if item.status == "accepted"),
@@ -137,6 +176,14 @@ def _paper_steps(result: AutonomousResult, accepted_children: dict | None = None
             audit_text = (
                 accepted_attempt.audit_response if accepted_attempt else row.get("audit", "")
             )
+            model_id = next(
+                (
+                    item.get("model_id")
+                    for item in reversed(accepted_attempt.model_telemetry)
+                    if item.get("selected_as_derivation")
+                ),
+                None,
+            ) if accepted_attempt else None
             minor_match = re.search(r"(?im)^MINOR:\s*(.+)$", audit_text or "")
             if minor_match and minor_match.group(1).strip().lower() not in ("none", "n/a"):
                 minor_parts = [part for part in minor_match.group(1).split(";") if part.strip()]
@@ -148,7 +195,8 @@ def _paper_steps(result: AutonomousResult, accepted_children: dict | None = None
                     "parent_id": step_id,
                     "parent_goal": step["goal"],
                     "goal": goal,
-                    "content": row.get("content", ""),
+                    "content": content,
+                    "structured_checkpoint": structured_checkpoint,
                     "attempts": retries,
                     "minor_count": minors,
                     "audit": audit_text,
@@ -157,6 +205,7 @@ def _paper_steps(result: AutonomousResult, accepted_children: dict | None = None
                     ),
                     "attempt_history": node_attempts,
                     "plan_index": index,
+                    "model_id": model_id,
                 }
             )
     return output
@@ -166,20 +215,53 @@ def _render_derivation_markdown(
     result: AutonomousResult, accepted_children: dict | None = None
 ) -> str:
     steps = _paper_steps(result, accepted_children)
-    lines = [f"# {result.task}: derivation", ""]
-    for step in steps:
+    task_title = (
+        result.task.replace("_", " ")
+        .title()
+        .replace("Qed", "QED")
+        .replace("Eft", "EFT")
+        .replace("Phi4", "phi^4")
+    )
+    lines = [
+        f"# {task_title}",
+        "",
+        f"> Run status: **{result.status.replace('_', ' ')}**",
+        "> This is the accepted derivation only; rejected attempts and checker "
+        "logs are in `report.html`.",
+        "",
+        "## Contents",
+        "",
+    ]
+    for index, step in enumerate(steps, start=1):
+        goal = _normalize_step_markdown(step["goal"])
+        lines.append(f"{index}. [Step {index}](#step-{index}) — {goal}")
+    lines.append("")
+    for index, step in enumerate(steps, start=1):
+        goal = _normalize_step_markdown(step["goal"])
         lines.extend(
             [
-                f"## {step['parent_id']}: {step['parent_goal']}"
-                if step["id"] == step["parent_id"]
-                else f"### {step['id']}: {step['goal']}",
+                f'<a id="step-{index}"></a>',
+                f"## Step {index}: {goal}",
                 "",
-                step["content"],
+                (
+                    f"> Model: `{step['model_id']}`\n\n"
+                    if step.get("model_id")
+                    else ""
+                ),
+                _readable_step_content(step["content"]),
                 "",
             ]
         )
     if result.final_amplitude:
-        lines.extend(["## Final result", "", result.final_amplitude, ""])
+        lines.extend(
+            [
+                '<a id="final-result"></a>',
+                "## Final result",
+                "",
+                _readable_step_content(result.final_amplitude),
+                "",
+            ]
+        )
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -198,16 +280,32 @@ def _compact_run_data(result: AutonomousResult, accepted_children: dict | None) 
             "diagnostic": attempt.diagnostic,
             "audit_response": attempt.audit_response,
             "deterministic_checks": attempt.deterministic_checks,
+            "model_telemetry": attempt.model_telemetry,
         }
         if attempt.status in ("rejected", "hygiene_rejected", "deterministic_rejection"):
             row["proposal"] = attempt.proposal
         else:
             row["accepted_step"] = _stable_id(node_id)
         compact_attempts.append(row)
+    model_summary = (
+        {
+            "router": "role-based",
+            "used": list(
+                dict.fromkeys(
+                    item.get("model_id")
+                    for item in result.model_telemetry
+                    if item.get("model_id")
+                )
+            ),
+        }
+        if result.model_router_enabled
+        else {"derivation": result.derivation_model, "audit": result.audit_model}
+    )
     return {
         "task": result.task,
         "status": result.status,
-        "models": {"derivation": result.derivation_model, "audit": result.audit_model},
+        "models": model_summary,
+        "model_telemetry": result.model_telemetry,
         "plan": result.plan,
         "accepted_steps": [
             {
@@ -215,6 +313,7 @@ def _compact_run_data(result: AutonomousResult, accepted_children: dict | None) 
                 "parent_id": step["parent_id"],
                 "goal": step["goal"],
                 "content": step["content"],
+                "structured_checkpoint": step["structured_checkpoint"],
                 "attempts": step["attempts"],
                 "minor_count": step["minor_count"],
             }
@@ -242,6 +341,7 @@ def _html_report(result: AutonomousResult, accepted_children: dict | None) -> st
                     "attempts": step["attempts"],
                     "minor_count": step["minor_count"],
                     "plan_index": step["plan_index"],
+                    "model_id": step["model_id"],
                 }
                 for step in steps
             ],
@@ -291,6 +391,14 @@ def _html_report(result: AutonomousResult, accepted_children: dict | None) -> st
                     )
                     + "</pre>"
                 )
+        if step["structured_checkpoint"] is not None:
+            checkpoints.append(
+                "<h4>Structured checkpoint</h4><pre>"
+                + html.escape(
+                    json.dumps(step["structured_checkpoint"], ensure_ascii=False, indent=2)
+                )
+                + "</pre>"
+            )
         audit_markup.append(
             f'<div class="audit-history" '
             f'data-node="{html.escape(step["anchor"], quote=True)}" hidden>'
@@ -321,6 +429,8 @@ def _html_report(result: AutonomousResult, accepted_children: dict | None) -> st
             if step["attempts"] == 1
             else f"FIXED · {step['attempts']} tries"
         )
+        if step.get("model_id"):
+            badge += f" · {step['model_id']}"
         sections.append(
             f'<section class="step" id="{html.escape(step["anchor"], quote=True)}">'
             f'<h2><span class="markdown" '
@@ -551,7 +661,11 @@ function renderMarkdown(source, target, inline = false) {{
             : formula.slice(2, -2);
       span.className = display ? "math-display" : "math-inline";
       try {{
-        katex.render(body, span, {{displayMode: display, throwOnError: false}});
+        katex.render(body, span, {{
+          displayMode: display,
+          throwOnError: false,
+          macros: {{ "\\\\slashed": "\\\\not\\\\!" }}
+        }});
       }} catch (_error) {{
         span.textContent = formula;
       }}
@@ -686,12 +800,28 @@ def _safe_pre(text: str) -> str:
 def _render_report(result: AutonomousResult, accepted_children: dict | None = None) -> str:
     accepted_children = accepted_children or {}
     accepted_parents = {row["step_id"] for row in result.accepted_steps}
+    if result.model_router_enabled:
+        used_models = list(
+            dict.fromkeys(
+                item.get("model_id")
+                for item in result.model_telemetry
+                if item.get("model_id")
+            )
+        )
+        model_lines = [
+            "- Model routing: **role-based router**",
+            "- Models used: `" + "`, `".join(used_models or ["none recorded"]) + "`",
+        ]
+    else:
+        model_lines = [
+            f"- Derivation model: `{result.derivation_model}`",
+            f"- Audit model: `{result.audit_model}`",
+        ]
     sections = [
         f"# Autonomous derivation: {result.task}",
         "",
         f"- Status: **{result.status}**",
-        f"- Derivation model: `{result.derivation_model}`",
-        f"- Audit model: `{result.audit_model}`",
+        *model_lines,
         "",
         "## Problem interpretation",
         "",

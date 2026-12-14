@@ -147,6 +147,51 @@ def test_planner_prompt_includes_binding_lagrangian_conventions():
     assert "Tree amplitude: c4" in message
 
 
+def test_blocking_python_check_skips_audit_and_pass_report_is_injected(tmp_path):
+    profile_path = tmp_path / "profile.json"
+    profile = TheoryProfile(
+        "pre_audit_check",
+        ("phi",),
+        (),
+        0,
+        "none",
+        "other",
+        substep_checkers={"final": ("cas_sympy",)},
+        conventions={"METRIC": "(+,-,-,-)"},
+    )
+    profile_path.write_text(json.dumps(profile.to_dict()), encoding="utf-8")
+    task = Task("pre_audit_check", "Derive a simple expression.", profile_path)
+    invalid = (
+        "Derived candidate.\n```checkpoint\n"
+        '{"equivalences":[{"lhs":"s+t","rhs":"s-t"}]}\n```'
+    )
+    valid = (
+        "Corrected candidate.\n```checkpoint\n"
+        '{"equivalences":[{"lhs":"s+t","rhs":"t+s"}]}\n```'
+    )
+    derivation = ScriptedLLM(
+        [
+            plan(("final", "Establish the Lagrangian and derive the expression", [])),
+            invalid,
+            valid,
+        ]
+    )
+    auditor = ScriptedLLM([audit("ACCEPT", "final")])
+
+    result = run_autonomous_derivation(
+        task, derivation, auditor, runs_dir=tmp_path, max_step_retries=1
+    )
+
+    assert result.status == "completed_unverified"
+    assert len(derivation.calls) == 3
+    assert len(auditor.calls) == 1
+    audit_payload = json.loads(auditor.calls[0][0]["text"])
+    assert "Deterministic Checker Report (Verified in Python)" in (
+        audit_payload["deterministic_checker_report"]
+    )
+    assert result.attempts[0].status == "deterministic_rejection"
+
+
 def test_nested_plan_validates_child_schema_and_legacy_rows_remain_permissive():
     valid = nested_plan(
         (
@@ -1154,18 +1199,18 @@ def test_rejection_returns_diagnostic_and_derivation_corrects_it(tmp_path):
     result = execute(
         tmp_path,
         [plan(("final", "derive final amplitude", [])), BAD, GOOD],
-        [
-            audit("REJECT", "final", "Recheck the finite constant from the parameter integral."),
-            audit("ACCEPT", "final"),
-        ],
+        [audit("ACCEPT", "final")],
         retries=1,
     )
     assert result.status == "completed_verified"
-    assert [attempt.status for attempt in result.attempts] == ["rejected", "accepted"]
+    assert [attempt.status for attempt in result.attempts] == [
+        "deterministic_rejection",
+        "accepted",
+    ]
     assert not (Path(result.run_dir) / "events.jsonl").exists()
     steps = (Path(result.run_dir) / "steps.md").read_text()
-    assert "Recheck the finite constant" in steps
-    assert "rejected" in steps
+    assert "deterministic_rejection" in steps
+    assert "A_loop" in steps
 
 
 def test_earlier_checkpoint_invalidates_dependent_work_and_backtracks(tmp_path):
@@ -1309,6 +1354,7 @@ def test_deterministic_rejection_recomputes_descendants_only(monkeypatch, tmp_pa
                     }
                 ],
             },
+            {"available": True, "passed": True, "kind": "deterministic", "checks": []},
             {"available": True, "passed": True, "kind": "deterministic", "checks": []},
         ]
     )

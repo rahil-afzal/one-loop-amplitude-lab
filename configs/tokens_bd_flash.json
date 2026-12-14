@@ -1,0 +1,58 @@
+{
+  "base_url": "https://tokens.bd/v1",
+  "api_key_env": "OPENAI_API_KEY",
+  "timeout_s": 180,
+  "max_concurrent_requests": 2,
+  "retry_attempts": 2,
+  "strict_models": false,
+  "roles": {
+    "deriver_primary": {
+      "model_id": "claude-haiku-5-5",
+      "alias_tokens": ["claude", "haiku", "5", "5"],
+      "fallback_aliases": [["anthropic", "claude", "haiku"]],
+      "family": "anthropic",
+      "max_tokens": 16384,
+      "fallback_roles": ["deriver_escalation"]
+    },
+    "deriver_escalation": {
+      "model_id": "google/gemini-3.8-flash",
+      "alias_tokens": ["gemini", "3.8", "flash"],
+      "family": "google",
+      "max_tokens": 32768
+    },
+    "auditor_pool": [
+      {
+        "model_id": "qwen/qwen-3.8-flash",
+        "alias_tokens": ["qwen", "3.8", "flash"],
+        "family": "qwen",
+        "max_tokens": 16384
+      },
+      {
+        "model_id": "hy4-flash",
+        "alias_tokens": ["hy4", "flash"],
+        "family": "tencent",
+        "max_tokens": 16384
+      },
+      {
+        "model_id": "google/gemini-3.8-flash",
+        "alias_tokens": ["gemini", "3.8", "flash"],
+        "family": "google",
+        "max_tokens": 32768
+      },
+      {
+        "model_id": "deepseek-ai/deepseek-v4.1-flash-1017",
+        "alias_tokens": ["deepseek", "v4.1", "flash"],
+        "family": "deepseek",
+        "max_tokens": 16384
+      }
+    ],
+    "utility": {
+      "model_id": "z-ai/glm-5.3-flash",
+      "alias_tokens": ["glm", "5.3", "flash"],
+      "fallback_aliases": [["hy4", "flash"]],
+      "family": "zhipu",
+      "max_tokens": 4096,
+      "temperature": 0.1
+    }
+  }
+}

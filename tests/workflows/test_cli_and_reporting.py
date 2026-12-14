@@ -5,6 +5,25 @@ import pytest
 from amplitude_lab import __version__
 from amplitude_lab.cli import main
 from amplitude_lab.workflows.llm import ScriptedLLM
+from amplitude_lab.workflows.router import RoutedCompletion, RouterConfig
+
+
+def _install_fake_router(monkeypatch, cli, instance=None):
+    class FakeRouter:
+        def __init__(self, config):
+            self.config = config
+            self.strict = None
+
+        def discover_and_resolve_models(self, strict=False):
+            self.strict = strict
+            return self.config.roles
+
+        def close(self):
+            pass
+
+    router = instance or FakeRouter(RouterConfig.default())
+    monkeypatch.setattr(cli, "ModelRouter", lambda _config: router)
+    return router
 
 
 def test_help_lists_only_retained_commands(capsys):
@@ -60,7 +79,7 @@ def test_derive_defaults_to_repository_runs_folder(monkeypatch):
     import amplitude_lab.cli as cli
 
     captured = {}
-    monkeypatch.setattr(cli, "role_llm_from_env", lambda *_args, **_kwargs: object())
+    router = _install_fake_router(monkeypatch, cli)
 
     def fake_run(_task, *_llms, **kwargs):
         captured.update(kwargs)
@@ -70,6 +89,8 @@ def test_derive_defaults_to_repository_runs_folder(monkeypatch):
 
     assert main(["derive", "--task", "phi4_dim4", "--jsonl-events"]) == 0
     assert captured["runs_dir"] == cli.DEFAULT_RUNS_DIR
+    assert captured["model_router"] is router
+    assert router.strict is False
     assert cli.DEFAULT_RUNS_DIR == cli.Path(cli.__file__).resolve().parents[2] / "runs"
 
 
@@ -114,21 +135,61 @@ def test_derive_cli_runs_scripted_offline_workflow(monkeypatch, tmp_path, capsys
     )
     good = (
         "Derivation.\n"
+        "```checkpoint\n"
+        '{"expressions":{"A_tree":"c4"}}\n'
+        "```\n"
         "```final\n"
         "A_tree = c4\n"
         "A_loop = c4**2/(32*pi**2) * "
         "(6 - log(-s/mu2) - log(-t/mu2) - log(-u/mu2))\n"
         "beta_c4 = -3*c4**2/(16*pi**2)\n"
-        "```"
+        "```\n"
     )
     audit = "VERDICT: ACCEPT\nPREVIOUS: none\nBLOCKING: none\nMINOR: none\nINVALIDATE: none\n"
     derivation = ScriptedLLM([plan, good])
     auditor = ScriptedLLM([audit])
-    monkeypatch.setattr(
-        cli,
-        "role_llm_from_env",
-        lambda role, *_args, **_kwargs: derivation if role == "derivation" else auditor,
-    )
+    class ScriptedRouter:
+        config = RouterConfig.default()
+
+        def discover_and_resolve_models(self, strict=False):
+            assert strict is False
+            return self.config.roles
+
+        def deriver_role_for_attempt(self, role, _attempt):
+            return role, None, False
+
+        def complete(
+            self,
+            role,
+            system,
+            messages,
+            on_token,
+            *,
+            attempt=1,
+            **_kwargs,
+        ):
+            model = derivation if role.startswith("deriver") else auditor
+            text = model.complete_stream(system, messages, on_token)
+            family = "deepseek" if role.startswith("deriver") else "qwen"
+            telemetry = {
+         "role": role,
+         "model_id": role,
+         "family": family,
+         "attempt": attempt,
+         "escalated": False,
+         "consensus_used": False,
+         "failover_from": None,
+         "input_tokens": 1,
+         "output_tokens": 1,
+         "latency_s": 0.01,
+            }
+            return RoutedCompletion(text, telemetry, [telemetry])
+
+        def close(self):
+            pass
+
+    router = ScriptedRouter()
+    monkeypatch.setattr(cli, "ModelRouter", lambda _config: router)
 
     code = main(
         [
@@ -154,10 +215,18 @@ def test_derive_cli_runs_scripted_offline_workflow(monkeypatch, tmp_path, capsys
     assert "cdn.jsdelivr.net/npm/marked" in html
     assert "Print / Save as PDF" in html
     assert "Show Audit History" in html
+    assert r'"\\slashed": "\\not\\!"' in html
     assert "A_loop =" in markdown
+    assert "## Contents" in markdown
+    assert "```checkpoint" not in markdown
+    assert "```checkpoint" not in html
     accepted_attempts = [row for row in run_data["attempts"] if row["status"] == "accepted"]
     assert accepted_attempts and all("proposal" not in row for row in accepted_attempts)
     assert "content" in run_data["accepted_steps"][0]
+    assert run_data["accepted_steps"][0]["structured_checkpoint"] == {
+        "expressions": {"A_tree": "c4"}
+    }
+    assert "```checkpoint" not in run_data["accepted_steps"][0]["content"]
 
 
 def test_report_markdown_sanitizes_math_tables_and_headings():
@@ -180,6 +249,60 @@ def test_report_markdown_sanitizes_math_tables_and_headings():
     assert "$x_1*y$" in normalized
     assert "$$\nx_1|y\n$$" in normalized
     assert "\n$$\nx_2\n$$" in normalized
+
+
+def test_readable_markdown_formats_slash_notation_and_removes_machine_blocks():
+    from types import SimpleNamespace
+
+    from amplitude_lab.workflows.reporting import (
+        _normalize_step_markdown,
+        _render_derivation_markdown,
+    )
+
+    normalized = _normalize_step_markdown(
+        r"Inline $\slashed{p}$, bare $\slashed q$, and $\slashed\epsilon$."
+    )
+    assert r"$\not\!{p}$" in normalized
+    assert r"$\not\! q$" in normalized
+    assert r"$\not\!\epsilon$" in normalized
+
+    result = SimpleNamespace(
+        task="qed_compton",
+        status="completed_verified",
+        plan=[
+            {
+                "id": "rules",
+                "goal": r"Derive the fermion propagator $\slashed{p}+m$",
+                "depends_on": [],
+                "substeps": [],
+            }
+        ],
+        accepted_steps=[
+            {
+                "step_id": "rules",
+                "goal": r"Derive the fermion propagator $\slashed{p}+m$",
+                "content": (
+                    "The numerator is $\\slashed{p}+m$.\n\n"
+                    "```checkpoint\ninternal expression data\n```\n"
+                    "**Checkpoint**\n"
+                    "- duplicate machine-readable result\n"
+                    "FINAL_EXPR: internal = 1"
+                ),
+                "attempt": 1,
+            }
+        ],
+        attempts=[],
+        final_amplitude="",
+    )
+    markdown = _render_derivation_markdown(result)
+    assert "## Contents" in markdown
+    assert "[Step 1](#step-1)" in markdown
+    assert r"## Step 1: Derive the fermion propagator $\not\!{p}+m$" in markdown
+    assert r"$\not\!{p}+m$" in markdown
+    assert r"\slashed" not in markdown
+    assert "internal expression data" not in markdown
+    assert "duplicate machine-readable result" not in markdown
+    assert "FINAL_EXPR:" not in markdown
 
 
 def test_html_audit_content_is_escaped_in_pre_not_rendered_as_markdown():

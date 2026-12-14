@@ -19,8 +19,7 @@ from .checks import CheckContext, get_checkers, run_checks
 from .invariants import conventions_from_prompt, lagrangian_sign_from_text
 from .ledger import EqLedger, extract_final_expr, markovian_prompt
 from .llm import LLMError
-from .plan_parse import ( 
-    _JSON_FENCE,
+from .plan_parse import (
     _STEP_ID,
     DerivationStep,
     DerivationSubstep,
@@ -31,14 +30,13 @@ from .plan_parse import (
 )
 from .profile import TheoryProfile, build_notation_contract, classify_profile, load_profile
 from .prompts import assemble
-from .reporting import (  
-    _format_audit_response,
+from .reporting import (
+    _format_audit_response as _format_audit_response,
+)
+from .reporting import (
     _render_markdown_reports,
-    _render_report,
-    _render_response,
-    _render_steps_report,
-    _write_shareable_reports,
     _write_markdown_reports,
+    _write_shareable_reports,
 )
 from .verification import (
     lint_final_block,
@@ -82,6 +80,7 @@ class StepAttempt:
     audit_response: str = ""
     deterministic_checks: dict | None = None
     substep_id: str | None = None
+    model_telemetry: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -115,6 +114,8 @@ class AutonomousResult:
     minor_notes: list[str] = field(default_factory=list)
     error_code: str | None = None
     child_statuses: dict[str, dict] = field(default_factory=dict)
+    model_telemetry: list[dict] = field(default_factory=list)
+    model_router_enabled: bool = False
 
     def to_dict(self) -> dict:
         value = asdict(self)
@@ -149,6 +150,35 @@ def _complete(llm, system, messages, on_token: Callable[[str], None]) -> str:
     if response:
         on_token(response)
     return response
+
+
+def _routed_complete(
+    llm,
+    router,
+    role,
+    system,
+    messages,
+    on_token,
+    *,
+    attempt=1,
+    avoid_families=None,
+    escalated=False,
+):
+    if router is None:
+        return (
+            _complete(llm, system, messages, on_token),
+            [],
+        )
+    completion = router.complete(
+        role,
+        system,
+        messages,
+        on_token,
+        attempt=attempt,
+        avoid_families=avoid_families,
+        escalated=escalated,
+    )
+    return completion.text, completion.attempts
 
 
 def _token_handler(
@@ -211,10 +241,20 @@ def _step_dict(step: DerivationStep) -> dict:
         "depends_on": step.depends_on,
     }
     if step.explicit_substeps:
-        row["substeps"] = [
-            {"id": child.id, "goal": child.goal, "depends_on": child.depends_on}
-            for child in step.substeps
-        ]
+        row["substeps"] = []
+        for child in step.substeps:
+            substep = {
+                "id": child.id,
+                "goal": child.goal,
+                "depends_on": child.depends_on,
+            }
+            if child.consensus:
+                substep["consensus"] = True
+            row["substeps"].append(substep)
+    if step.preferred_deriver_role:
+        row["preferred_deriver_role"] = step.preferred_deriver_role
+    if step.consensus:
+        row["consensus"] = True
     return row
 
 
@@ -228,6 +268,7 @@ def _planner_message(
     prompt: str,
     profile: TheoryProfile,
     hard_constraints: dict | None = None,
+    router_enabled: bool = False,
 ) -> str:
     if hard_constraints:
         prompt += (
@@ -237,10 +278,21 @@ def _planner_message(
             f"\n- Vertex factor: {hard_constraints['vertex_factor']}"
             f"\n- Tree amplitude: {hard_constraints['A_tree']}"
         )
-    if not profile.canonical_substeps:
-        return prompt
-    canonical = "\n".join(f"- {step}" for step in profile.canonical_substeps)
-    return f"{prompt}\n\nRequired canonical substeps, in order:\n{canonical}"
+    if profile.canonical_substeps:
+        canonical = "\n".join(f"- {step}" for step in profile.canonical_substeps)
+        if profile.output_target == "scalar_eft_amplitudes":
+            prompt = f"{prompt}\n\nRequired top-level phases, in order:\n{canonical}"
+        else:
+            prompt = f"{prompt}\n\nRequired canonical substeps, in order:\n{canonical}"
+    if router_enabled:
+        prompt += (
+            "\n\nOptional router plan fields: a top-level step may include "
+            '"preferred_deriver_role" with value "deriver_primary" or '
+            '"deriver_escalation", and may set "consensus": true when blind parallel '
+            "derivation is useful. For independent top-down tracks, prefer "
+            '"deriver_escalation".'
+        )
+    return prompt
 
 
 def _final_answer_text(content: str, final_keys: tuple[str, ...]) -> str:
@@ -263,6 +315,155 @@ def _check_failure_feedback(verification: dict) -> str:
     return "\n".join(lines)
 
 
+def _scalar_eft_plan(profile: TheoryProfile) -> list[DerivationStep]:
+    phase_ids = profile.canonical_substeps
+    phase_children = {
+        "eft_basis_and_lagrangian": (
+            ("tree_basis", "Establish the EFT Lagrangian and derive the tree-level amplitude basis."),
+        ),
+        "one_loop_amplitude_A1": (
+            ("A1_dim4", "Derive the A1 dim-4 tree and one-loop amplitude and beta function."),
+            ("A1_dim6", "Derive the A1 dim-6 one-loop amplitude and verify its UV finiteness."),
+            (
+                "A1_dim8",
+                "Derive the A1 dim-8 tree and one-loop amplitude, finite terms, and beta function.",
+            ),
+        ),
+        "one_loop_amplitude_A12": (
+            ("A12_dim4", "Derive the A12 dim-4 tree and one-loop amplitude and beta function."),
+            ("A12_dim6", "Derive the A12 dim-6 tree and one-loop amplitude and beta function."),
+            (
+                "A12_dim8",
+                "Derive the A12 dim-8 tree and one-loop amplitude, finite terms, and beta functions.",
+            ),
+        ),
+    }
+    result = []
+    previous_phase = None
+    for phase_id in phase_ids:
+        rows = phase_children[phase_id]
+        children = []
+        previous_child = None
+        for child_id, goal in rows:
+            dependencies = (previous_child,) if previous_child else ()
+            children.append(
+                DerivationSubstep(
+                    child_id,
+                    goal,
+                    dependencies,
+                    consensus=child_id in ("A1_dim8", "A12_dim8"),
+                )
+            )
+            previous_child = child_id
+        phase_dependencies = ()
+        if previous_phase is not None:
+            phase_dependencies = (previous_phase,)
+        result.append(
+            DerivationStep(
+                phase_id,
+                (
+                    "Establish and justify the two-scalar EFT Lagrangian, then derive "
+                    "the requested tree-level amplitude basis."
+                    if phase_id == "eft_basis_and_lagrangian"
+                    else f"Derive the selected one-loop amplitudes for {phase_id}."
+                ),
+                phase_dependencies,
+                tuple(children),
+                explicit_substeps=True,
+            )
+        )
+        previous_phase = phase_id
+    return result
+
+
+def _evaluate_step_candidate(proposal, profile, state, result, task, node, key, last_node):
+    hygiene = "" if proposal.strip() else "Derivation agent returned an empty step."
+    if not hygiene:
+        hygiene = _hygiene_problem(proposal, key == last_node)
+    if not hygiene:
+        hygiene = _final_expr_problem(proposal, profile)
+    if not hygiene and key == last_node and "phi4_reference" in profile.checker_ids:
+        lint_problems = lint_final_block(proposal)
+        if lint_problems:
+            hygiene = (
+                "Final block failed local checks. Fix exactly these; the physics need "
+                "not be re-derived unless a check says so:\n"
+                + "\n".join(f"- {item}" for item in lint_problems)
+            )
+    elif not hygiene and key == last_node and "structural" in profile.checker_ids:
+        context = CheckContext(
+            profile,
+            proposal,
+            _ledger_from_accepted(state),
+            result.notation_contract,
+            task.derivation_prompt,
+            state.get("hard_constraints", {}),
+            _accepted_checkpoint_objects(state["accepted"]),
+            state.get("conventions", {}),
+        )
+        structural = get_checkers(("structural",))[0]
+        structural_results = structural(_final_expression_values(proposal), context)
+        failed = [check for check in structural_results if not check.passed]
+        if failed:
+            hygiene = "Final expressions failed structural checks:\n" + "\n".join(
+                f"- {check.name}: {check.message}" for check in failed
+            )
+    step_checker_ids = tuple(
+        dict.fromkeys(
+            (
+                *profile.substep_checkers.get(node["substep_id"] or "", ()),
+                *profile.substep_checkers.get(node["step_id"], ()),
+                *(
+                    profile.checker_ids
+                    if key == last_node and _contains_profile_final_result(proposal, profile)
+                    else ()
+                ),
+            )
+        )
+    )
+    verification = None
+    if not hygiene and step_checker_ids:
+        temporary_ledger = _ledger_from_accepted(state)
+        temporary_ledger.add_from(key, proposal)
+        step_profile = replace(profile, checker_ids=step_checker_ids)
+        verification = run_checks(
+            step_profile,
+            proposal,
+            temporary_ledger,
+            contract=result.notation_contract,
+            prompt=task.derivation_prompt,
+            hard_constraints=state.get("hard_constraints", {}),
+            accepted_checkpoints=_accepted_checkpoint_objects(state["accepted"]),
+            conventions=state.get("conventions", {}),
+        )
+        if not verification["passed"]:
+            hygiene = _check_failure_feedback(verification)
+    return hygiene, step_checker_ids, verification
+
+
+def _consensus_expression_diff(left: str, right: str) -> dict[str, dict[str, str]]:
+    left_values = _final_expression_values(left)
+    right_values = _final_expression_values(right)
+    differing = {}
+    for name in sorted(set(left_values) | set(right_values)):
+        left_value = re.sub(r"\s+", "", left_values.get(name, ""))
+        right_value = re.sub(r"\s+", "", right_values.get(name, ""))
+        if left_value != right_value:
+            differing[name] = {
+                "deriver_primary": left_values.get(name, "<missing>"),
+                "deriver_escalation": right_values.get(name, "<missing>"),
+            }
+    if not left_values and not right_values:
+        left_text = re.sub(r"\s+", " ", left).strip()
+        right_text = re.sub(r"\s+", " ", right).strip()
+        if left_text != right_text:
+            differing["proposal"] = {
+                "deriver_primary": left_text[:1200],
+                "deriver_escalation": right_text[:1200],
+            }
+    return differing
+
+
 def _step_nodes(steps: list[DerivationStep]) -> list[dict]:
     result = []
     for step in steps:
@@ -277,6 +478,8 @@ def _step_nodes(steps: list[DerivationStep]) -> list[dict]:
                         f"{step.id}.{dependency}" for dependency in child.depends_on
                     ],
                     "parent_dependencies": list(step.depends_on),
+                    "preferred_deriver_role": step.preferred_deriver_role,
+                    "consensus": child.consensus or step.consensus,
                 }
             )
     return result
@@ -391,6 +594,79 @@ def _final_expression_values(proposal: str) -> dict[str, str]:
     return values
 
 
+def _contains_profile_final_result(proposal: str, profile) -> bool:
+    if _FINAL_BLOCK.search(proposal or ""):
+        return True
+    expressions = _final_expression_values(proposal)
+    return bool(profile.final_keys) and set(profile.final_keys) <= set(expressions)
+
+
+def _checkpoint_object(content: str) -> dict:
+    for block in reversed(_CHECKPOINT_BLOCK.findall(content or "")):
+        try:
+            value = json.loads(block)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict):
+            return value
+    return {}
+
+
+def _repair_checkpoint_with_utility(router, proposal: str, attempt_number: int):
+    matches = list(_CHECKPOINT_BLOCK.finditer(proposal or ""))
+    if not matches:
+        return proposal, []
+    match = matches[-1]
+    try:
+        parsed_checkpoint = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        parsed_checkpoint = None
+    if isinstance(parsed_checkpoint, dict):
+        return proposal, []
+    completion = router.complete(
+        "utility",
+        (
+            "Repair the JSON checkpoint only. Preserve its intended fields and values, "
+            "return one valid JSON object, and do not add prose or markdown fences."
+        ),
+        [{"role": "user", "text": match.group(1)}],
+        attempt=attempt_number,
+    )
+    try:
+        repaired = _json_object(completion.text)
+    except (ValueError, json.JSONDecodeError) as exc:
+        error = LLMError(f"Utility model returned an invalid checkpoint JSON object: {exc}")
+        error.telemetry = completion.attempts
+        raise error from None
+    block = "```checkpoint\n" + json.dumps(repaired, ensure_ascii=False) + "\n```"
+    return proposal[: match.start()] + block + proposal[match.end() :], completion.attempts
+
+
+def _accepted_checkpoint_objects(accepted: dict) -> dict[str, dict]:
+    checkpoints = {}
+    for node_id, row in accepted.items():
+        checkpoint = _checkpoint_object(row.get("content", ""))
+        checkpoint.setdefault("content", row.get("content", ""))
+        checkpoints[node_id] = checkpoint
+    return checkpoints
+
+
+def _deterministic_checker_report(verification: dict | None) -> str:
+    if not verification:
+        return ""
+    passed = [
+        check
+        for check in verification.get("checks", [])
+        if check.get("status") == "passed" and check.get("passed")
+    ]
+    if not passed:
+        return ""
+    return "\n".join(
+        ["Deterministic Checker Report (Verified in Python):"]
+        + [f"- {check['name']}: {check['message']}" for check in passed]
+    )
+
+
 def _snapshot_state(state: dict) -> dict:
     return {
         "schema_version": 2,
@@ -405,6 +681,7 @@ def _snapshot_state(state: dict) -> dict:
         "queue": list(state["queue"]),
         "accepted": deepcopy(state["accepted"]),
         "attempts": [_attempt_dict(attempt) for attempt in state["attempts"]],
+        "model_telemetry": deepcopy(state.get("model_telemetry", [])),
         "retry_counts": dict(state["retry_counts"]),
         "node_statuses": dict(state["node_statuses"]),
         "retired_ids": sorted(state["retired_ids"]),
@@ -417,6 +694,7 @@ def _snapshot_state(state: dict) -> dict:
         "last_proposals": dict(state.get("last_proposals", {})),
         "det_checks": dict(state.get("det_checks", {})),
         "hard_constraints": dict(state.get("hard_constraints", {})),
+        "conventions": dict(state.get("conventions", {})),
         "interpretation": state.get("interpretation", ""),
         "lagrangian": state.get("lagrangian", ""),
         "strategy": state.get("strategy", ""),
@@ -561,13 +839,15 @@ def run_autonomous_derivation(
     task,
     derivation_llm,
     audit_llm,
-    runs_dir="runs",
+    runs_dir: str | Path = "runs",
     max_step_retries=5,
     on_event=None,
     self_consistency_samples=0,
     max_replans=1,
     max_substep_retries=None,
     max_substep_insertions=3,
+    convention_overrides: dict | None = None,
+    model_router=None,
 ) -> AutonomousResult:
     """Run a bounded parent/substep DAG, checkpointing each committed transition."""
     for name, value in (
@@ -588,27 +868,49 @@ def run_autonomous_derivation(
     if not task.derivation_prompt.strip():
         raise ValueError(f"task {task.name!r} has no derivation prompt")
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    run_dir = Path(runs_dir) / f"{stamp}-{task.name}-agent"
+    run_label = getattr(task, "run_name", None) or task.name
+    run_dir = Path(runs_dir) / f"{stamp}-{run_label}-agent"
     suffix = 1
     while run_dir.exists():
         suffix += 1
-        run_dir = Path(runs_dir) / f"{stamp}-{task.name}-agent-{suffix}"
+        run_dir = Path(runs_dir) / f"{stamp}-{run_label}-agent-{suffix}"
     run_dir.mkdir(parents=True)
     log = _RunLog(on_event)
     result = AutonomousResult(
         task=task.name,
         status="failed",
         run_dir=str(run_dir),
-        derivation_model=getattr(derivation_llm, "name", "unknown"),
-        audit_model=getattr(audit_llm, "name", "unknown"),
+        derivation_model=getattr(
+            derivation_llm, "name", "role-based-router" if model_router else "unknown"
+        ),
+        audit_model=getattr(audit_llm, "name", "role-based-router" if model_router else "unknown"),
+        model_router_enabled=model_router is not None,
     )
     last_written_reports = None
     (run_dir / "prompt.md").write_text(task.derivation_prompt, encoding="utf-8")
-    (run_dir / "meta.json").write_text(
-        json.dumps(
+    run_metadata = {
+        "task": task.name,
+        "workflow": "autonomous_stepwise_audit",
+        "max_step_retries": max_step_retries,
+        "max_substep_retries": max_substep_retries,
+        "max_substep_insertions": max_substep_insertions,
+        "max_replans": max_replans,
+        "streaming": bool(model_router is not None or getattr(derivation_llm, "stream", False)),
+    }
+    if model_router is not None:
+        run_metadata["model_router"] = {
+            "base_url": model_router.config.base_url,
+            "roles": {
+                role: [
+                    {"model_id": spec.model_id, "family": spec.family}
+                    for spec in specs
+                ]
+                for role, specs in model_router.config.roles.items()
+            },
+        }
+    else:
+        run_metadata.update(
             {
-                "task": task.name,
-                "workflow": "autonomous_stepwise_audit",
                 "derivation_model": result.derivation_model,
                 "audit_model": result.audit_model,
                 "derivation_client": (
@@ -621,22 +923,16 @@ def run_autonomous_derivation(
                     if hasattr(audit_llm, "describe")
                     else {"name": result.audit_model}
                 ),
-                "max_step_retries": max_step_retries,
-                "max_substep_retries": max_substep_retries,
-                "max_substep_insertions": max_substep_insertions,
-                "max_replans": max_replans,
-                "streaming": bool(getattr(derivation_llm, "stream", False)),
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+            }
+        )
+    (run_dir / "meta.json").write_text(json.dumps(run_metadata, indent=2), encoding="utf-8")
     state = {
         "status": "running",
         "steps": [],
         "queue": [],
         "accepted": {},
         "attempts": [],
+        "model_telemetry": [],
         "retry_counts": {},
         "node_statuses": {},
         "retired_ids": set(),
@@ -644,6 +940,7 @@ def run_autonomous_derivation(
         "replans_used": 0,
         "ledgers": {},
         "feedback": {},
+        "conventions": {},
         "error": "",
         "error_code": None,
         "verification": {},
@@ -672,6 +969,7 @@ def run_autonomous_derivation(
         result.assumptions = candidate.get("assumptions", [])
         result.plan = [_step_dict(step) for step in candidate["steps"]]
         result.attempts = candidate["attempts"]
+        result.model_telemetry = candidate.get("model_telemetry", [])
         result.accepted_steps = _aggregate_accepted(candidate["steps"], candidate["accepted"])
         if any(step.explicit_substeps for step in candidate["steps"]):
             result.child_statuses = {
@@ -846,6 +1144,7 @@ def run_autonomous_derivation(
         result.error = message
         result.accepted_steps = _aggregate_accepted(state["steps"], state["accepted"])
         result.attempts = state["attempts"]
+        result.model_telemetry = state.get("model_telemetry", [])
 
     try:
         log.emit(
@@ -866,7 +1165,13 @@ def run_autonomous_derivation(
                     gauge_group="unknown",
                     output_target="unknown",
                 )
+        if convention_overrides:
+            profile = replace(
+                profile,
+                conventions={**profile.conventions, **convention_overrides},
+            )
         state["profile"] = profile.to_dict()
+        state["conventions"] = deepcopy(profile.conventions)
         plan_system = assemble("plan", profile)
         derive_system = assemble("derive", profile)
         audit_system = assemble("audit", profile)
@@ -880,26 +1185,44 @@ def run_autonomous_derivation(
         )
         log.emit("profile.ready", "planning", profile=profile.to_dict())
         planner_constraints = hard.as_dict() if hard is not None else None
-        plan_request = _planner_message(task.derivation_prompt, profile, planner_constraints)
+        plan_request = _planner_message(
+            task.derivation_prompt, profile, planner_constraints, model_router is not None
+        )
         for plan_round in range(2):
-            plan_text = _complete(
-                derivation_llm,
-                plan_system,
-                [{"role": "user", "text": plan_request}],
-                _token_handler(log, "planning", "derivation"),
-            )
+            try:
+                plan_text, call_telemetry = _routed_complete(
+                    derivation_llm,
+                    model_router,
+                    "deriver_primary",
+                    plan_system,
+                    [{"role": "user", "text": plan_request}],
+                    _token_handler(log, "planning", "derivation"),
+                    attempt=plan_round + 1,
+                )
+            except LLMError as exc:
+                failed_telemetry = getattr(exc, "telemetry", [])
+                if failed_telemetry:
+                    failed_candidate = deepcopy(state)
+                    failed_candidate["model_telemetry"].extend(failed_telemetry)
+                    publish(failed_candidate)
+                raise
             plan_candidate = deepcopy(state)
             plan_candidate["planner_responses"].append(plan_text)
+            plan_candidate["model_telemetry"].extend(call_telemetry)
             publish(plan_candidate)
             (run_dir / "plan_raw.md").write_text(plan_text, encoding="utf-8")
             try:
-                steps = parse_plan(plan_text)
                 (
                     result.interpretation,
                     result.lagrangian,
                     result.strategy,
                     result.assumptions,
                 ) = _plan_overview(plan_text)
+                steps = (
+                    _scalar_eft_plan(profile)
+                    if profile.output_target == "scalar_eft_amplitudes"
+                    else parse_plan(plan_text)
+                )
             except PlanError as exc:
                 if plan_round:
                     raise
@@ -914,6 +1237,7 @@ def run_autonomous_derivation(
                     task.derivation_prompt + "\n\nPlan validation feedback: " + feedback,
                     profile,
                     planner_constraints,
+                    model_router is not None,
                 )
                 log.emit(
                     "plan.validation_retry",
@@ -942,6 +1266,7 @@ def run_autonomous_derivation(
                 task.derivation_prompt + "\n\nBinding correction: " + conflict,
                 profile,
                 planner_constraints,
+                model_router is not None,
             )
         state["interpretation"] = result.interpretation
         state["lagrangian"] = result.lagrangian
@@ -990,6 +1315,8 @@ def run_autonomous_derivation(
                     contract=state["notation_contract"],
                     prompt=task.derivation_prompt,
                     hard_constraints=state.get("hard_constraints", {}),
+                    accepted_checkpoints=_accepted_checkpoint_objects(state["accepted"]),
+                    conventions=state.get("conventions", {}),
                 )
                 candidate = deepcopy(state)
                 candidate["verification"] = verification
@@ -1178,6 +1505,23 @@ def run_autonomous_derivation(
             }
             if key == first_node:
                 prompt["original_problem"] = task.derivation_prompt
+            preferred_role = (
+                node.get("preferred_deriver_role")
+                or (
+                    "deriver_escalation"
+                    if re.search(r"\btrack\s*b\b|top[\s-]*down", step.goal, re.IGNORECASE)
+                    else "deriver_primary"
+                )
+            )
+            generation_role = preferred_role
+            avoid_generation_families = None
+            escalated = attempt_number >= 3
+            if model_router is not None:
+                (
+                    generation_role,
+                    avoid_generation_families,
+                    escalated,
+                ) = model_router.deriver_role_for_attempt(preferred_role, attempt_number)
             last_node = nodes[-1]["key"]
             markov = profile.output_target in {
                 "spin_avg_M2",
@@ -1226,22 +1570,175 @@ def run_autonomous_derivation(
                 goal=child.goal,
             )
             proposal_parts = []
+            generation_telemetry = []
+            consensus_checks = None
+            generation_family = None
+            generation_model_id = None
+            referee_used = False
+            token_receiver = _token_handler(
+                log,
+                "generating",
+                "derivation",
+                node["step_id"],
+                proposal_parts,
+                node["substep_id"],
+            )
             try:
-                proposal = _complete(
-                    derivation_llm,
-                    derive_system,
-                    [{"role": "user", "text": json.dumps(prompt, ensure_ascii=False)}],
-                    _token_handler(
-                        log,
-                        "generating",
-                        "derivation",
-                        node["step_id"],
-                        proposal_parts,
-                        node["substep_id"],
-                    ),
-                )
+                if model_router is not None and node.get("consensus"):
+                    consensus_run = model_router.run_consensus(
+                        derive_system,
+                        [{"role": "user", "text": json.dumps(prompt, ensure_ascii=False)}],
+                        attempt=attempt_number,
+                        preferred_role=preferred_role,
+                    )
+                    generation_telemetry.extend(
+                        row
+                        for item in consensus_run.candidates
+                        for row in item.attempts
+                    )
+                    generation_telemetry.extend(
+                        row
+                        for error in consensus_run.errors
+                        for row in error.telemetry
+                    )
+                    evaluated = [
+                        (
+                            item,
+                            _evaluate_step_candidate(
+                                item.text, profile, state, result, task, node, key, last_node
+                            ),
+                        )
+                        for item in consensus_run.candidates
+                    ]
+                    passed = [item for item in evaluated if not item[1][0]]
+                    if len(passed) == 1:
+                        selected_completion, consensus_checks = passed[0]
+                    else:
+                        selected_completion = evaluated[0][0]
+                        selected_checks = evaluated[0][1]
+                        if len(evaluated) > 1:
+                            alternate_completion, alternate_checks = evaluated[1]
+                            expressions_diff = _consensus_expression_diff(
+                                selected_completion.text, alternate_completion.text
+                            )
+                            both_pass = not selected_checks[0] and not alternate_checks[0]
+                            both_fail_differently = (
+                                selected_checks[0]
+                                and alternate_checks[0]
+                                and selected_checks[0] != alternate_checks[0]
+                            )
+                            if expressions_diff and (both_pass or both_fail_differently):
+                                referee_prompt = {
+                                    "instruction": (
+                                        "Compare two independent derivations. Use the "
+                                        "deterministic-check results and expression diff to "
+                                        "select or synthesize the correct candidate. Return a "
+                                        "clean derivation step only, not a critique."
+                                    ),
+                                    "candidate_a": selected_completion.text,
+                                    "candidate_a_checks": {
+                                        "diagnostic": selected_checks[0],
+                                        "passed": selected_checks[2]["passed"]
+                                        if selected_checks[2]
+                                        else not selected_checks[0],
+                                    },
+                                    "candidate_b": alternate_completion.text,
+                                    "candidate_b_checks": {
+                                        "diagnostic": alternate_checks[0],
+                                        "passed": alternate_checks[2]["passed"]
+                                        if alternate_checks[2]
+                                        else not alternate_checks[0],
+                                    },
+                                    "expression_diff": expressions_diff,
+                                }
+                                referee = model_router.complete(
+                                    "auditor_pool",
+                                    (
+                                        "You are a third-family derivation referee. You have no "
+                                        "tools. Evaluate the provided deterministic Python "
+                                        "checker results and return only the corrected step."
+                                    ),
+                                    [
+                                        {
+                                            "role": "user",
+                                            "text": json.dumps(referee_prompt, ensure_ascii=False),
+                                        }
+                                    ],
+                                    attempt=attempt_number,
+                                    avoid_families={
+                                        selected_completion.telemetry["family"],
+                                        alternate_completion.telemetry["family"],
+                                    },
+                                    consensus_used=True,
+                                )
+                                generation_telemetry.extend(referee.attempts)
+                                proposal = referee.text
+                                generation_family = referee.telemetry["family"]
+                                generation_model_id = referee.telemetry["model_id"]
+                                consensus_checks = None
+                                referee_used = True
+                            else:
+                                consensus_checks = selected_checks
+                        else:
+                            consensus_checks = selected_checks
+                    if not referee_used:
+                        proposal = selected_completion.text
+                        generation_family = selected_completion.telemetry["family"]
+                        generation_model_id = selected_completion.telemetry["model_id"]
+                else:
+                    proposal, generation_telemetry = _routed_complete(
+                        derivation_llm,
+                        model_router,
+                        generation_role,
+                        derive_system,
+                        [{"role": "user", "text": json.dumps(prompt, ensure_ascii=False)}],
+                        token_receiver if model_router is None else lambda _token: None,
+                        attempt=attempt_number,
+                        avoid_families=avoid_generation_families,
+                        escalated=escalated,
+                    )
+                    generation_family = next(
+                        (
+                            item.get("family")
+                            for item in reversed(generation_telemetry)
+                            if not item.get("error")
+                        ),
+                        None,
+                    )
+                    generation_model_id = next(
+                        (
+                            item.get("model_id")
+                            for item in reversed(generation_telemetry)
+                            if not item.get("error")
+                        ),
+                        None,
+                    )
+                applicable_checkers = {
+                    *profile.checker_ids,
+                    *profile.substep_checkers.get(node["substep_id"] or "", ()),
+                    *profile.substep_checkers.get(node["step_id"], ()),
+                }
+                if model_router is not None and "cas_sympy" in applicable_checkers:
+                    proposal, repair_telemetry = _repair_checkpoint_with_utility(
+                        model_router, proposal, attempt_number
+                    )
+                    generation_telemetry.extend(repair_telemetry)
+                    if repair_telemetry:
+                        consensus_checks = None
+                if generation_model_id:
+                    for telemetry_row in reversed(generation_telemetry):
+                        if (
+                            telemetry_row.get("model_id") == generation_model_id
+                            and not telemetry_row.get("error")
+                        ):
+                            telemetry_row["selected_as_derivation"] = True
+                            break
+                if model_router is not None:
+                    token_receiver(proposal)
             except LLMError as exc:
+                generation_telemetry.extend(getattr(exc, "telemetry", []))
                 candidate = deepcopy(state)
+                candidate["model_telemetry"].extend(generation_telemetry)
                 candidate["attempts"].append(
                     StepAttempt(
                         node["step_id"],
@@ -1251,6 +1748,7 @@ def run_autonomous_derivation(
                         str(exc),
                         "generation_failed",
                         substep_id=node["substep_id"],
+                        model_telemetry=generation_telemetry,
                     )
                 )
                 candidate["node_statuses"][key] = "generation_failed"
@@ -1258,6 +1756,7 @@ def run_autonomous_derivation(
                 raise
             if not proposal.strip():
                 candidate = deepcopy(state)
+                candidate["model_telemetry"].extend(generation_telemetry)
                 candidate["attempts"].append(
                     StepAttempt(
                         node["step_id"],
@@ -1267,6 +1766,7 @@ def run_autonomous_derivation(
                         "Derivation agent returned an empty step.",
                         "generation_failed",
                         substep_id=node["substep_id"],
+                        model_telemetry=generation_telemetry,
                     )
                 )
                 candidate["node_statuses"][key] = "generation_failed"
@@ -1281,67 +1781,28 @@ def run_autonomous_derivation(
                 "",
                 "generated",
                 substep_id=node["substep_id"],
+                model_telemetry=generation_telemetry,
             )
             candidate = deepcopy(state)
+            candidate["model_telemetry"].extend(generation_telemetry)
             candidate["attempts"].append(attempt)
             candidate.setdefault("last_proposals", {})[key] = proposal
             candidate["node_statuses"][key] = "awaiting_audit"
             publish(candidate)
             attempt_index = len(state["attempts"]) - 1
-            hygiene = _hygiene_problem(proposal, key == last_node)
-            if not hygiene:
-                hygiene = _final_expr_problem(proposal, profile)
-            if not hygiene and key == last_node and "phi4_reference" in profile.checker_ids:
-                lint_problems = lint_final_block(proposal)
-                if lint_problems:
-                    hygiene = (
-                        "Final block failed local checks. Fix exactly these; the physics need "
-                        "not be re-derived unless a check says so:\n"
-                        + "\n".join(f"- {item}" for item in lint_problems)
-                    )
-            elif not hygiene and key == last_node and "structural" in profile.checker_ids:
-                context = CheckContext(
-                    profile,
-                    proposal,
-                    _ledger_from_accepted(state),
-                    result.notation_contract,
-                    task.derivation_prompt,
-                    state.get("hard_constraints", {}),
-                )
-                structural = get_checkers(("structural",))[0]
-                structural_results = structural(_final_expression_values(proposal), context)
-                failed = [check for check in structural_results if not check.passed]
-                if failed:
-                    hygiene = "Final expressions failed structural checks:\n" + "\n".join(
-                        f"- {check.name}: {check.message}" for check in failed
-                    )
-            step_checker_ids = tuple(
-                dict.fromkeys(
-                    (
-                        *profile.substep_checkers.get(node["substep_id"] or "", ()),
-                        *profile.substep_checkers.get(node["step_id"], ()),
-                    )
+            hygiene, _step_checker_ids, step_verification = (
+                consensus_checks
+                if consensus_checks is not None
+                else _evaluate_step_candidate(
+                    proposal, profile, state, result, task, node, key, last_node
                 )
             )
-            if not hygiene and step_checker_ids:
-                temporary_ledger = _ledger_from_accepted(state)
-                temporary_ledger.add_from(key, proposal)
-                step_profile = replace(profile, checker_ids=step_checker_ids)
-                step_verification = run_checks(
-                    step_profile,
-                    proposal,
-                    temporary_ledger,
-                    contract=result.notation_contract,
-                    prompt=task.derivation_prompt,
-                    hard_constraints=state.get("hard_constraints", {}),
-                )
+            if step_verification is not None:
                 attempt = deepcopy(state["attempts"][attempt_index])
                 attempt.deterministic_checks = step_verification
                 candidate = deepcopy(state)
                 candidate["attempts"][attempt_index] = attempt
                 publish(candidate)
-                if not step_verification["passed"]:
-                    hygiene = _check_failure_feedback(step_verification)
             if hygiene:
                 attempt = deepcopy(state["attempts"][attempt_index])
                 attempt.verdict = "HYGIENE"
@@ -1425,6 +1886,11 @@ def run_autonomous_derivation(
                 if key == first_node:
                     audit_prompt["original_problem"] = task.derivation_prompt
                 audit_prompt["hard_constraints"] = state.get("hard_constraints", {})
+            checker_report = _deterministic_checker_report(
+                state["attempts"][attempt_index].deterministic_checks
+            )
+            if checker_report:
+                audit_prompt["deterministic_checker_report"] = checker_report
             if key == last_node and not markov:
                 audit_prompt["safe_syntax"] = safe_syntax_spec()
             raw_audits = []
@@ -1441,8 +1907,18 @@ def run_autonomous_derivation(
                     )
                 audit_parts = []
                 try:
-                    audit_response = _complete(
+                    deriver_family = generation_family or next(
+                        (
+                            item.get("family")
+                            for item in reversed(generation_telemetry)
+                            if not item.get("error")
+                        ),
+                        None,
+                    )
+                    audit_response, audit_telemetry = _routed_complete(
                         audit_llm,
+                        model_router,
+                        "auditor_pool",
                         audit_system,
                         [{"role": "user", "text": json.dumps(audit_prompt, ensure_ascii=False)}],
                         _token_handler(
@@ -1453,17 +1929,29 @@ def run_autonomous_derivation(
                             audit_parts,
                             node["substep_id"],
                         ),
+                        attempt=attempt_number,
+                        avoid_families={deriver_family} if deriver_family else None,
                     )
                 except LLMError as exc:
                     candidate = deepcopy(state)
+                    failed_telemetry = getattr(exc, "telemetry", [])
+                    candidate["model_telemetry"].extend(failed_telemetry)
                     failed_attempt = deepcopy(candidate["attempts"][attempt_index])
                     failed_attempt.verdict = "UNAVAILABLE"
                     failed_attempt.diagnostic = str(exc)
                     failed_attempt.status = "audit_failed"
+                    failed_attempt.model_telemetry.extend(failed_telemetry)
                     candidate["attempts"][attempt_index] = failed_attempt
                     candidate["node_statuses"][key] = "audit_failed"
                     publish(candidate)
                     raise
+                if audit_telemetry:
+                    candidate = deepcopy(state)
+                    candidate["model_telemetry"].extend(audit_telemetry)
+                    audited_attempt = deepcopy(candidate["attempts"][attempt_index])
+                    audited_attempt.model_telemetry.extend(audit_telemetry)
+                    candidate["attempts"][attempt_index] = audited_attempt
+                    publish(candidate)
                 raw_audits.append(audit_response)
                 parsed = _audit_payload(audit_response, key)
                 decision = decide(parsed)
@@ -1568,15 +2056,28 @@ def run_autonomous_derivation(
                         + (diagnostic or "The current plan needs revision."),
                         profile,
                         planner_constraints,
+                        model_router is not None,
                     )
-                    new_plan_text = _complete(
-                        derivation_llm,
-                        plan_system,
-                        [{"role": "user", "text": replan_prompt}],
-                        _token_handler(log, "planning", "derivation"),
-                    )
+                    try:
+                        new_plan_text, plan_telemetry = _routed_complete(
+                            derivation_llm,
+                            model_router,
+                            "deriver_primary",
+                            plan_system,
+                            [{"role": "user", "text": replan_prompt}],
+                            _token_handler(log, "planning", "derivation"),
+                            attempt=candidate["replans_used"] + 1,
+                        )
+                    except LLMError as exc:
+                        failed_telemetry = getattr(exc, "telemetry", [])
+                        if failed_telemetry:
+                            failed_candidate = deepcopy(state)
+                            failed_candidate["model_telemetry"].extend(failed_telemetry)
+                            publish(failed_candidate)
+                        raise
                     plan_candidate = deepcopy(state)
                     plan_candidate["planner_responses"].append(new_plan_text)
+                    plan_candidate["model_telemetry"].extend(plan_telemetry)
                     publish(plan_candidate)
                     candidate = deepcopy(state)
                     new_steps = parse_plan(new_plan_text)

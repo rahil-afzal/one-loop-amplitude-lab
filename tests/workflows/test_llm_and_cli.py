@@ -7,10 +7,10 @@ from amplitude_lab.workflows.llm import (
     DEFAULT_OPENAI_BASE_URL,
     DEFAULT_OPENAI_MAX_RETRIES,
     DEFAULT_OPENAI_MAX_TOKENS,
+    DEFAULT_STREAM_RETRIES,
     LLMError,
     OpenAICompatibleLLM,
     llm_from_env,
-    role_llm_from_env,
 )
 
 
@@ -28,40 +28,6 @@ def test_compatible_provider_config_from_env(monkeypatch):
     assert client.max_tokens == DEFAULT_OPENAI_MAX_TOKENS
     assert "gateway-secret" not in repr(client)
     assert "gateway-secret" not in str(client.describe())
-
-
-def test_role_clients_load_independent_credentials_models_and_urls(monkeypatch):
-    monkeypatch.setenv("DERIVATION_API_KEY", "derivation-secret")
-    monkeypatch.setenv("DERIVATION_MODEL", "provider/derive")
-    monkeypatch.setenv("DERIVATION_BASE_URL", "https://derive.example/v1")
-    monkeypatch.setenv("AUDIT_API_KEY", "audit-secret")
-    monkeypatch.setenv("AUDIT_MODEL", "provider/audit")
-    monkeypatch.setenv("AUDIT_BASE_URL", "https://audit.example/v1")
-    monkeypatch.setenv("DERIVATION_REASONING_EFFORT", "high")
-    monkeypatch.setenv("STREAMING_ENABLED", "true")
-    derivation = role_llm_from_env("derivation", "fallback/derive", use_dotenv=False)
-    audit = role_llm_from_env("audit", "fallback/audit", use_dotenv=False)
-
-    assert derivation.model == "provider/derive"
-    assert derivation.base_url == "https://derive.example/v1"
-    assert derivation._key == "derivation-secret"
-    assert derivation.reasoning_effort == "high"
-    assert audit.model == "provider/audit"
-    assert audit.base_url == "https://audit.example/v1"
-    assert audit._key == "audit-secret"
-    assert derivation.stream and audit.stream
-    assert "secret" not in repr(derivation) + repr(audit)
-
-
-def test_role_clients_fall_back_to_legacy_openai_environment(monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "shared-key")
-    monkeypatch.setenv("OPENAI_BASE_URL", "https://legacy.example/v1")
-    monkeypatch.setenv("STREAMING_ENABLED", "false")
-    client = role_llm_from_env("audit", "provider/audit", use_dotenv=False)
-    assert client.model == "provider/audit"
-    assert client.base_url == "https://legacy.example/v1"
-    assert client._key == "shared-key"
-    assert client.stream is False
 
 
 def test_explicit_timeout_overrides_environment(monkeypatch):
@@ -182,7 +148,9 @@ def test_compatible_provider_upstream_error_has_retry_guidance(monkeypatch):
     with pytest.raises(LLMError) as error:
         client.complete("system", [{"role": "user", "text": "prompt"}])
 
-    assert "retries transient provider errors up to 2 times" in str(error.value)
+    assert "SDK retries eligible transient request errors up to 2 times" in str(
+        error.value
+    )
     assert "check the provider's status" in str(error.value)
     assert "secret-token" not in str(error.value)
 
@@ -236,6 +204,134 @@ def test_compatible_provider_streaming_joins_content_and_closes_stream(monkeypat
     assert tokens == ["derived ", "result"]
     assert seen["request"]["stream"] is True
     assert client.describe()["stream"] is True
+
+
+def test_stream_interruption_retries_whole_response_without_leaking_partial_tokens(
+    monkeypatch,
+):
+    class APIError(Exception):
+        pass
+
+    def chunk(content, finish_reason=None):
+        return types.SimpleNamespace(
+            choices=[
+                types.SimpleNamespace(
+                    delta=types.SimpleNamespace(content=content),
+                    finish_reason=finish_reason,
+                )
+            ]
+        )
+
+    class InterruptedStream:
+        def __init__(self):
+            self.closed = False
+
+        def __iter__(self):
+            yield chunk("partial answer")
+            raise APIError("upstream stream interrupted")
+
+        def close(self):
+            self.closed = True
+
+    first_stream = InterruptedStream()
+    request_count = 0
+
+    class Completions:
+        def create(self, **_kwargs):
+            nonlocal request_count
+            request_count += 1
+            if request_count == 1:
+                return first_stream
+            return iter([chunk("complete "), chunk("answer", "stop")])
+
+    class Client:
+        def __init__(self, **_kwargs):
+            self.chat = types.SimpleNamespace(completions=Completions())
+
+    delays = []
+    monkeypatch.setattr("amplitude_lab.workflows.llm.time.sleep", delays.append)
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=Client))
+    client = OpenAICompatibleLLM("key", "provider/model", stream=True)
+    tokens = []
+
+    result = client.complete_stream(
+        "system",
+        [{"role": "user", "text": "prompt"}],
+        tokens.append,
+    )
+
+    assert result == "complete answer"
+    assert tokens == ["complete ", "answer"]
+    assert request_count == 2
+    assert first_stream.closed
+    assert delays == [1]
+
+
+def test_stream_interruption_stops_after_bounded_retries(monkeypatch):
+    class APIError(Exception):
+        pass
+
+    request_count = 0
+
+    class InterruptedStream:
+        def __iter__(self):
+            yield types.SimpleNamespace(
+                choices=[
+                    types.SimpleNamespace(
+                        delta=types.SimpleNamespace(content="incomplete"),
+                        finish_reason=None,
+                    )
+                ]
+            )
+            raise APIError("upstream stream interrupted")
+
+        def close(self):
+            pass
+
+    class Completions:
+        def create(self, **_kwargs):
+            nonlocal request_count
+            request_count += 1
+            return InterruptedStream()
+
+    class Client:
+        def __init__(self, **_kwargs):
+            self.chat = types.SimpleNamespace(completions=Completions())
+
+    monkeypatch.setattr("amplitude_lab.workflows.llm.time.sleep", lambda _delay: None)
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=Client))
+    client = OpenAICompatibleLLM("key", "provider/model", stream=True)
+
+    with pytest.raises(LLMError, match="harness retried this streaming request"):
+        client.complete("system", [{"role": "user", "text": "prompt"}])
+
+    assert request_count == DEFAULT_STREAM_RETRIES + 1
+
+
+def test_non_transient_stream_error_is_not_retried(monkeypatch):
+    class APIError(Exception):
+        status_code = 400
+
+    request_count = 0
+
+    class Completions:
+        def create(self, **_kwargs):
+            nonlocal request_count
+            request_count += 1
+            raise APIError("invalid request")
+
+    class Client:
+        def __init__(self, **_kwargs):
+            self.chat = types.SimpleNamespace(completions=Completions())
+
+    monkeypatch.setattr("amplitude_lab.workflows.llm.time.sleep", lambda _delay: None)
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=Client))
+    client = OpenAICompatibleLLM("key", "provider/model", stream=True)
+
+    with pytest.raises(LLMError, match="APIError: invalid request"):
+        client.complete("system", [{"role": "user", "text": "prompt"}])
+
+    assert request_count == 1
 
 
 def test_compatible_provider_streaming_uses_finish_reason_for_empty_response(monkeypatch):

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from . import one_loop, phi4, qed_tree, structural  # noqa: F401  (register on import)
+from . import cas_sympy, one_loop, phi4, qed_tree, scalar_eft_amplitude, structural  # noqa: F401
 from .base import (  # noqa: F401
     CheckContext,
     CheckResult,
@@ -10,13 +10,3 @@ from .base import (  # noqa: F401
     register,
     run_checks,
 )
-
-try:  # optional CAS hook, a placeholder until a SymPy-based checker is integrated
-    import sympy as _sympy  # noqa: F401
-
-    @register("cas_sympy")
-    def cas_sympy(final: dict, ctx) -> list:
-        return []
-
-except ImportError:  # pragma: no cover
-    pass

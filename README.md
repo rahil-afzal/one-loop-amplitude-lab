@@ -1,151 +1,193 @@
-# one-loop-amplitude-lab
+# One-Loop Amplitude Lab
 
-A small, testable workspace for one-loop scattering amplitudes.
+One-Loop Amplitude Lab runs step-by-step derivations of scattering amplitudes, records
+the work, and applies deterministic checks where a checker is available. Derivations use
+the role-based model router by default; it discovers available models from the configured
+OpenAI-compatible gateway and routes derivation, audit, and utility requests.
 
-The project:
+> **Important:** an AI audit is not a mathematical proof. Read the run status and checks
+> before relying on a result.
 
-- runs checkpointed autonomous derivations with separate planning, derivation, and audit models;
-- prints packaged analytical task prompts;
-- verifies saved final answers against the retained repository amplitude implementation;
-- records derivation attempts and audit checkpoints for inspection.
+## 1. Open the project
 
-The supported benchmark is the massless two-scalar dimension-four sector at one loop
-in MS-bar. See [Scope and roadmap](docs/ROADMAP.md) and
-[Physics conventions](docs/CONVENTIONS.md) for limitations.
-
-## Quick start
-
-### 1. Install
-
-Create an editable development install:
+In PowerShell, go to the repository folder:
 
 ```powershell
-python -m pip install -e ".[dev]"
+cd D:\GitHub\one-loop-amplitude-lab
 ```
 
-### 2. Print a task prompt
+Use the Python environment already configured for this project. If the project has not
+been installed in that environment yet, install the package and its AI-provider client
+once:
 
 ```powershell
-python -m amplitude_lab task --task phi4_dim4
+python -m pip install -e ".[openai-compatible]"
 ```
 
-### 3. Verify a saved derivation
+The project requires Python 3.10 or newer. To see the available commands:
 
 ```powershell
-python -m amplitude_lab verify runs/<run-name>/response.md
+python -m amplitude_lab --help
 ```
 
-### 4. Run the tests
+## 2. Choose a task
+
+| Task ID | What it derives |
+|---|---|
+| `phi4_dim4` | One-loop scattering amplitude for a massless real scalar |
+| `massive_scalar_2to2` | One-loop scattering amplitude for identical massive scalars |
+| `qed_compton` | Tree-level spin-averaged QED Compton scattering |
+| `qed_ee_mumu` | Tree-level electron-positron annihilation to muons |
+| `qed_vacpop_dim4` | One-loop QED photon vacuum polarization |
+| `scalar_eft_one_loop_amplitudes` | One-loop dim-4, dim-6, and dim-8 amplitudes for both scalar channels |
+
+Print a task's instructions without running an AI derivation:
+
+```powershell
+python -m amplitude_lab task --task qed_compton
+```
+
+Replace `qed_compton` with another task ID from the table.
+
+## 3. Set up AI access
+
+Derivations need an OpenAI-compatible provider. Copy the example configuration:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Open `.env` and set your gateway API key. The default router profile uses `tokens.bd`:
+
+```dotenv
+TOKENS_BD_API_KEY=your-provider-api-key
+TOKENS_BD_BASE_URL=https://tokens.bd/v1
+```
+
+Keep `.env` private; never commit API keys. `OPENAI_API_KEY` and `OPENAI_BASE_URL` are
+accepted as generic OpenAI-compatible aliases. The router profile and model ID overrides
+are documented in `configs\tokens_bd_flash.json`.
+
+### Model discovery and custom router config
+
+Every derivation automatically discovers model IDs from `/models` and resolves the
+built-in role aliases. Checking the catalog beforehand is optional:
+
+```powershell
+python -m amplitude_lab derive --list-models
+python -m amplitude_lab derive --verify-models
+```
+
+To customize model IDs, families, aliases, or per-role gateway settings, pass
+`--router-config configs\tokens_bd_flash.json` or set `MODEL_ROUTER_CONFIG`. Model IDs can
+vary by account; `--verify-models` performs a strict preflight and lists the gateway's exact
+IDs when a configured model cannot be resolved. Without a custom config, the built-in
+`tokens.bd` role profile is used.
+
+## 4. Run a derivation
+
+For example, to run QED Compton scattering and save the run under the repository's
+`runs` folder on D::
+
+```powershell
+python -m amplitude_lab derive --task qed_compton
+```
+
+The output directory defaults to the repository's `runs` folder, so `--output-dir` is
+optional when running from this checkout. Other examples:
+
+```powershell
+python -m amplitude_lab derive --task phi4_dim4
+python -m amplitude_lab derive --task massive_scalar_2to2
+python -m amplitude_lab derive --task qed_ee_mumu
+python -m amplitude_lab derive --task qed_vacpop_dim4
+python -m amplitude_lab derive --task scalar_eft_one_loop_amplitudes
+```
+
+Useful options:
+
+```powershell
+# Print machine-readable progress events
+python -m amplitude_lab derive --task qed_compton --jsonl-events
+
+# Allow up to four correction attempts per step
+python -m amplitude_lab derive --task qed_compton --max-step-retries 4
+
+# Both scalar EFT amplitudes (default); output is isolated by channel
+python -m amplitude_lab derive --task scalar_eft_one_loop_amplitudes --channel both --output-dir D:\GitHub\one-loop-amplitude-lab\runs
+
+# Only phi1 phi1 -> phi1 phi1
+python -m amplitude_lab derive --task scalar_eft_one_loop_amplitudes --channel A1 --output-dir D:\GitHub\one-loop-amplitude-lab\runs
+
+# Only phi1 phi2 -> phi1 phi2
+python -m amplitude_lab derive --task scalar_eft_one_loop_amplitudes --channel A12 --output-dir D:\GitHub\one-loop-amplitude-lab\runs
+```
+
+`--channel` is case-insensitive and accepts `both`, `A1`, or `A12`; aliases include
+`all`, `1`, `phi1phi1`, `12`, and `phi1phi2`. The channel tag is included in each run
+folder so single-channel and two-channel outputs cannot overwrite one another. The task
+command also accepts `--channel` to print the matching workflow instructions.
+
+See `python -m amplitude_lab derive --help` for all options.
+
+If a streamed provider response is interrupted, the harness retries the complete request
+up to two more times with a short backoff. Chunks from an interrupted attempt are
+discarded, so they cannot be duplicated or mixed into the derivation. For this reason,
+streamed text is shown after a full attempt completes rather than as each chunk arrives.
+
+## 5. Find and read the results
+
+Each run gets its own timestamped folder under `runs`, for example:
+
+```text
+runs/
+└── 20261211-090429-qed_compton-agent/
+```
+
+Start with these files:
+
+| File | How to use it |
+|---|---|
+| `report.html` | Open in a browser for the formatted derivation, contents links, checkpoints, and audit history. It loads math rendering from a CDN, so an internet connection is needed to render equations. |
+| `derivation.md` | Read the accepted derivation in Markdown. It includes a contents list and omits machine-only checkpoint data. |
+| `result.md` | Check the run outcome, deterministic checks, and final report. |
+| `response.md` | Read the generated response. |
+| `run.json` | Inspect structured run information, accepted steps, checkpoints, and attempts. |
+| `checkpoints.json` | Inspect the saved workflow state, useful when a run is interrupted or fails. |
+| `steps.md` | Review accepted steps and their audit summaries. |
+
+The command prints the run folder and report paths when it finishes. A run can also be
+opened directly by pasting its `report.html` path into your browser's address bar.
+
+## 6. Understand the run status
+
+- **`completed_verified`** — the configured deterministic checks passed.
+- **`completed_unverified`** — the workflow completed, but no applicable deterministic
+  verifier confirmed the final result.
+- **`failed`** or another incomplete status — a step, provider request, or workflow
+  operation did not complete successfully. Read `result.md` and `checkpoints.json` for
+  details; do not treat a partial derivation as verified.
+
+An AI audit and deterministic verification are different: the AI reviews reasoning and
+scope, while Python checkers validate only the properties they explicitly implement.
+
+## 7. Verify a saved response
+
+For tasks supported by the final-answer verifier, pass the run's response file:
+
+```powershell
+python -m amplitude_lab verify "runs\RUN_FOLDER\response.md"
+```
+
+Replace `RUN_FOLDER` with the timestamped folder name. The verifier reports whether its
+configured checks pass; it does not certify physics that is outside those checks.
+
+## 8. Run the tests
 
 ```powershell
 python -m pytest
 ```
 
-Core task and verify commands run offline. No API key is required for task printing or
-deterministic verification.
+## Contributing
 
-Keep credentials in environment variables or a local `.env` file. Do not commit API keys.
-
-## Optional LLM derivation
-
-The `derive` workflow sends a task prompt to separate derivation and audit models.
-It proposes one checkpoint at a time and audits each step independently. If a missing
-substep is discovered, the workflow can insert and audit it without rebuilding the whole
-plan. Rejected work is retried at its checkpoint; only dependent checkpoints are invalidated,
-while accepted independent work is retained. The workflow runs deterministic verification
-when a reference is available.
-
-An AI audit is not a proof:
-
-- `completed_verified` means the final answer passed a repository verifier;
-- `completed_unverified` means no deterministic verifier was configured;
-- a failed or unresolved step is never silently accepted.
-
-### Set up an OpenAI-compatible provider
-
-```powershell
-python -m pip install -e ".[openai-compatible]"
-Copy-Item .env.example .env
-```
-
-Edit `.env` and set at least:
-
-```dotenv
-OPENAI_API_KEY=your-provider-api-key
-OPENAI_BASE_URL=https://your-provider.example/v1
-DERIVATION_MODEL=your-derivation-model
-AUDIT_MODEL=your-audit-model
-```
-
-Both roles share `OPENAI_API_KEY` and `OPENAI_BASE_URL` unless overridden with
-`DERIVATION_API_KEY`, `DERIVATION_BASE_URL`, `AUDIT_API_KEY`, or `AUDIT_BASE_URL`.
-
-Other useful settings:
-
-- `MAX_STEP_RETRIES`: correction attempts per step, default `3`;
-- `LLM_TIMEOUT_SECONDS`: provider timeout, default `600`;
-- `OPENAI_MAX_TOKENS`: requested completion limit, default `128000`;
-- `STREAMING_ENABLED`: enable provider token streaming;
-- `DERIVATION_REASONING_EFFORT` and `AUDIT_REASONING_EFFORT`: optional provider parameters.
-
-### Run a derivation
-
-Terminal output:
-
-```powershell
-python -m amplitude_lab derive
-python -m amplitude_lab derive --max-step-retries 4
-```
-
-Machine-readable events:
-
-```powershell
-python -m amplitude_lab derive --jsonl-events
-```
-
-### Saved outputs
-
-Derivation runs are written under `runs/`:
-
-- Markdown reports refresh after committed checkpoints and include partial accepted
-  substeps, rejected attempts, and workflow failures. `checkpoints.json` records the
-  committed state if a run is interrupted.
-- `response.md`: generated final response;
-- `steps.md`: accepted derivation steps and audit summaries;
-- `result.md`: status, deterministic checks, and final report;
-- `checkpoints.json`: checkpoint state and attempt history;
-- `prompt.md`, `outcome.json`, and `plan.json`: task, result, and planning records.
-
-Verify a saved derivation:
-
-```powershell
-python -m amplitude_lab verify runs/<run-name>/response.md
-```
-
-## CLI reference
-
-| Command | Purpose |
-|---|---|
-| `task` | Print an analytical derivation prompt |
-| `derive` | Derive and independently audit each step |
-| `verify` | Verify the final block of a saved derivation |
-
-Run `python -m amplitude_lab --help` or `python -m amplitude_lab <command> --help`
-for all options.
-
-## Documentation
-
-- [Verification strategy](docs/VALIDATION.md): what the final-answer verifier proves and its limits
-- [Physics conventions](docs/CONVENTIONS.md): signs, prefactors, kinematics, and units
-- [Design](docs/design.md): architecture and workflow
-- [Roadmap](docs/ROADMAP.md): supported scope and next milestones
-- [Contributing](CONTRIBUTING.md): development and validation rules
-
-## Project layout
-
-- `src/amplitude_lab/physics/`: amplitude model, kinematics, conventions, and benchmarks
-- `src/amplitude_lab/integrals/`: retained bubble implementation
-- `src/amplitude_lab/workflows/`: autonomous derivation, task loading, audit, provider, and verification
-- `src/amplitude_lab/safe_expr.py`: strict final-expression parser
-- `tests/`: physics, parser, and workflow tests
-- `docs/`: conventions, validation, design, and roadmap
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development and validation rules.

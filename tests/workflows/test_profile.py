@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from amplitude_lab.workflows import prompts
+from amplitude_lab.workflows.autonomous import _planner_message
 from amplitude_lab.workflows.plan_parse import PlanError
 from amplitude_lab.workflows.profile import (
     TheoryProfile,
@@ -12,7 +13,13 @@ from amplitude_lab.workflows.profile import (
 )
 from amplitude_lab.workflows.task import Task
 
-TASKS = ("phi4_dim4", "qed_ee_mumu", "qed_compton", "qed_vacpop_dim4")
+TASKS = (
+    "phi4_dim4",
+    "qed_ee_mumu",
+    "qed_compton",
+    "qed_vacpop_dim4",
+    "scalar_eft_one_loop_amplitudes",
+)
 
 
 def _profile(name):
@@ -37,6 +44,32 @@ def test_modules_per_task():
     assert _profile("phi4_dim4").modules == ("scalar_1loop",)
     assert _profile("qed_compton").modules == ("qed_tree", "gauge_ward")
     assert _profile("qed_ee_mumu").modules == ("qed_tree",)
+    assert _profile("scalar_eft_one_loop_amplitudes").modules == ("scalar_eft_amplitude",)
+
+
+def test_scalar_eft_profile_pins_amplitude_conventions_and_three_phases():
+    profile = _profile("scalar_eft_one_loop_amplitudes")
+
+    assert profile.canonical_substeps == (
+        "eft_basis_and_lagrangian",
+        "one_loop_amplitude_A1",
+        "one_loop_amplitude_A12",
+    )
+    assert profile.conventions["MANDELSTAM"].endswith("s+t+u=0")
+    assert profile.conventions["FIELD_CONTENT"].startswith("two massless real scalars")
+    assert profile.checker_ids == (
+        "check_crossing_A1",
+        "check_crossing_A12",
+        "check_amplitude_rg_invariance",
+        "check_dimensional_consistency",
+    )
+    planner_prompt = _planner_message("planner", profile)
+    assert "Required top-level phases, in order" in planner_prompt
+    assert "Required canonical substeps" not in planner_prompt
+    contract = build_notation_contract(profile)
+    assert "RENORMALIZATION_SCHEME: overline-MS" in contract
+    for removed in ("s0", "Phi", "Sigma", "UV_MODEL", "DISPERSION"):
+        assert removed not in contract
 
 
 def test_contract_deterministic_and_bounded():
@@ -79,6 +112,7 @@ def test_prompt_budget_and_isolation():
             assert len(prompts.assemble(role, p)) <= 4000
     for module in ("scalar_1loop", "qed_tree", "gauge_ward"):
         assert len(prompts._read(module)) <= 1200
+    assert len(prompts._read("scalar_eft_amplitude")) <= 3000
     phi = prompts.assemble("derive", _profile("phi4_dim4"))
     assert "Ward" not in phi and "gamma^mu" not in phi
     qed = prompts.assemble("derive", _profile("qed_compton"))

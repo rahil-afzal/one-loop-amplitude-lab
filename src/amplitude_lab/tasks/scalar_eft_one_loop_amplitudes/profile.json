@@ -1,0 +1,75 @@
+{
+  "task_id": "scalar_eft_one_loop_amplitudes",
+  "particles": ["phi1", "phi1", "phi1", "phi1"],
+  "external_gauge_bosons": [],
+  "loop_order": 1,
+  "gauge_group": "none",
+  "output_target": "scalar_eft_amplitudes",
+  "masses": {
+    "phi1": "0",
+    "phi2": "0"
+  },
+  "final_keys": [],
+  "checker_ids": [
+    "check_crossing_A1",
+    "check_crossing_A12",
+    "check_amplitude_rg_invariance",
+    "check_dimensional_consistency"
+  ],
+  "mandelstam_sum": "0",
+  "crossing": "A1: all permutations; A12: s<->u",
+  "canonical_substeps": [
+    "eft_basis_and_lagrangian",
+    "one_loop_amplitude_A1",
+    "one_loop_amplitude_A12"
+  ],
+  "regularization": "d=4-2epsilon",
+  "renormalization_scheme": "MSbar",
+  "mass_dimension": 0,
+  "allowed_symbols": [
+    "s",
+    "t",
+    "u",
+    "mu",
+    "mu2",
+    "c1_4",
+    "c2_4",
+    "c12_4",
+    "c12_6",
+    "c1_8",
+    "c2_8",
+    "c12_su_8",
+    "c12_t_8",
+    "beta1_4",
+    "beta12_4",
+    "beta12_6",
+    "beta1_8",
+    "beta12_su_8",
+    "beta12_t_8",
+    "pi",
+    "I"
+  ],
+  "substep_checkers": {
+    "A1_dim8": [
+      "check_crossing_A1",
+      "check_amplitude_rg_invariance",
+      "check_dimensional_consistency"
+    ],
+    "A12_dim8": [
+      "check_crossing_A12",
+      "check_amplitude_rg_invariance",
+      "check_dimensional_consistency"
+    ]
+  },
+  "conventions": {
+    "FIELD_CONTENT": "two massless real scalars phi1,phi2 with separate Z2 symmetries; no odd-dimension or trilinear couplings",
+    "MOMENTA": "all external momenta outgoing and ordered A(1,2,3,4)",
+    "MANDELSTAM": "s=(p1+p2)^2, t=(p1+p3)^2, u=(p1+p4)^2; s+t+u=0",
+    "CHANNEL_LEGS": "A1=A(phi1(1) phi1(2) phi1(3) phi1(4)); A12=A(phi1(1) phi2(2) phi1(3) phi2(4)); t is the phi1 phi1 <-> phi2 phi2 invariant; s<->u swaps identical legs",
+    "DIMENSIONAL_REGULARIZATION": "d=4-2epsilon",
+    "RENORMALIZATION_SCHEME": "overline-MS",
+    "RENORMALIZATION_SCALE": "mu",
+    "WILSON_COEFFICIENTS": "c_i^[n] absorb 1/Lambda^(n-4)",
+    "selected_channel": "both"
+  }
+}

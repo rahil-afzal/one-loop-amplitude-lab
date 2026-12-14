@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import asdict, dataclass, field
-from typing import Callable, Iterable
+from types import MappingProxyType
+from typing import Callable, Iterable, Mapping
 
 
 @dataclass
@@ -25,7 +26,7 @@ class CheckResult:
             raise ValueError("CheckResult.passed must agree with its status")
 
 
-@dataclass
+@dataclass(frozen=True)
 class CheckContext:
     profile: object
     proposal: str
@@ -33,6 +34,14 @@ class CheckContext:
     contract: str
     prompt: str = ""
     hard_constraints: dict = field(default_factory=dict)
+    accepted_checkpoints: dict[str, dict] = field(default_factory=dict)
+    conventions: Mapping[str, object] = field(default_factory=dict)
+
+    def __post_init__(self):
+        object.__setattr__(self, "accepted_checkpoints", dict(self.accepted_checkpoints))
+        object.__setattr__(
+            self, "conventions", MappingProxyType(dict(self.conventions))
+        )
 
 
 Checker = Callable[[dict, CheckContext], list]
@@ -61,6 +70,8 @@ def run_checks(
     contract: str = "",
     prompt: str = "",
     hard_constraints: dict | None = None,
+    accepted_checkpoints: dict[str, dict] | None = None,
+    conventions: Mapping[str, object] | None = None,
 ) -> dict:
     """Run the profile's checkers on the proposal's FINAL_EXPR / final block."""
     from ..ledger import extract_final_expr
@@ -73,6 +84,8 @@ def run_checks(
         contract,
         prompt,
         hard_constraints if hard_constraints is not None else {},
+        accepted_checkpoints if accepted_checkpoints is not None else {},
+        conventions if conventions is not None else {},
     )
     final = extract_final_expr(proposal)
     final_blocks = re.findall(r"```final\s*\n(.*?)```", proposal or "", re.DOTALL | re.IGNORECASE)

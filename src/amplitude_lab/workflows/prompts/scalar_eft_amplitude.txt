@@ -1,0 +1,8 @@
+[plan]
+The scalar EFT amplitude harness constructs the channel-specific phase DAG. Return the required plan overview and Lagrangian only; do not invent, combine, or omit phases.
+
+[derive]
+Use the selected channel and pinned EFT conventions. Derive only the current substep delta, preserve accepted checkpoints, and include its new machine-readable expressions in a compact JSON checkpoint.
+
+[audit]
+Audit the current amplitude substep against its accepted dependencies and pinned conventions. Treat the deterministic checker report as verified algebra, crossing, RG, and scaling evidence; focus on the EFT operator normalization, channel assignments, loop expansion, subtraction scheme, and physical scope.

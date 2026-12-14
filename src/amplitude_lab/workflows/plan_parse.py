@@ -6,7 +6,6 @@ import json
 import re
 from dataclasses import dataclass
 
-
 _STEP_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 _JSON_FENCE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
 
@@ -22,6 +21,8 @@ class DerivationStep:
     depends_on: tuple[str, ...]
     substeps: tuple["DerivationSubstep", ...] = ()
     explicit_substeps: bool = False
+    preferred_deriver_role: str | None = None
+    consensus: bool = False
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,7 @@ class DerivationSubstep:
     id: str
     goal: str
     depends_on: tuple[str, ...]
+    consensus: bool = False
 
 
 def _json_object(text: str) -> dict:
@@ -66,9 +68,25 @@ def parse_plan(text: str) -> list[DerivationStep]:
             or any(item not in seen for item in dependencies)
         ):
             raise PlanError(f"step {step_id!r} dependencies must refer to unique earlier steps")
+        preferred_role = row.get("preferred_deriver_role")
+        if preferred_role not in (None, "deriver_primary", "deriver_escalation"):
+            raise PlanError(
+                f"step {step_id!r} preferred_deriver_role must be "
+                "'deriver_primary' or 'deriver_escalation'"
+            )
+        consensus = row.get("consensus", False)
+        if not isinstance(consensus, bool):
+            raise PlanError(f"step {step_id!r} consensus must be a boolean")
         explicit_substeps = "substeps" in row
         if explicit_substeps:
-            if set(row) != {"id", "goal", "depends_on", "substeps"}:
+            if set(row) - {
+                "id",
+                "goal",
+                "depends_on",
+                "substeps",
+                "preferred_deriver_role",
+                "consensus",
+            }:
                 raise PlanError(f"step {step_id!r} has unknown fields")
             raw_children = row["substeps"]
             if not isinstance(raw_children, list) or not 1 <= len(raw_children) <= 20:
@@ -76,10 +94,18 @@ def parse_plan(text: str) -> list[DerivationStep]:
             substeps = []
             child_ids = set()
             for child in raw_children:
-                if not isinstance(child, dict) or set(child) - {"id", "goal", "depends_on"}:
+                if not isinstance(child, dict) or set(child) - {
+                    "id",
+                    "goal",
+                    "depends_on",
+                    "consensus",
+                }:
                     raise PlanError(f"substeps in {step_id!r} must use the exact child schema")
                 child_id, child_goal = child.get("id"), child.get("goal")
                 child_deps = child.get("depends_on", [])
+                child_consensus = child.get("consensus", False)
+                if not isinstance(child_consensus, bool):
+                    raise PlanError(f"substep {child_id!r} consensus must be a boolean")
                 if (
                     not isinstance(child_id, str)
                     or not _STEP_ID.fullmatch(child_id)
@@ -103,7 +129,14 @@ def parse_plan(text: str) -> list[DerivationStep]:
                     raise PlanError(
                         f"substep {child_id!r} dependencies must refer to unique earlier substeps"
                     )
-                substeps.append(DerivationSubstep(child_id, child_goal.strip(), tuple(child_deps)))
+                substeps.append(
+                    DerivationSubstep(
+                        child_id,
+                        child_goal.strip(),
+                        tuple(child_deps),
+                        child_consensus,
+                    )
+                )
                 child_ids.add(child_id)
         else:
             # Legacy parent-only entries historically tolerated unrelated extra keys.
@@ -118,6 +151,8 @@ def parse_plan(text: str) -> list[DerivationStep]:
                 tuple(dependencies),
                 tuple(substeps),
                 explicit_substeps,
+                preferred_role,
+                consensus,
             )
         )
         seen.add(step_id)
