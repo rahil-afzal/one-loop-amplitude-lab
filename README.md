@@ -81,8 +81,9 @@ python -m amplitude_lab derive --verify-models
 To customize model IDs, families, aliases, or per-role gateway settings, pass
 `--router-config configs\tokens_bd_flash.json` or set `MODEL_ROUTER_CONFIG`. Model IDs can
 vary by account; `--verify-models` performs a strict preflight and lists the gateway's exact
-IDs when a configured model cannot be resolved. Without a custom config, the built-in
-`tokens.bd` role profile is used.
+IDs when a configured model cannot be resolved. The router requests up to 1,000,000 output
+tokens per call; actual model or gateway limits may be lower. Without a custom config, the
+built-in `tokens.bd` role profile is used.
 
 ## 4. Run a derivation
 

@@ -18,7 +18,6 @@ from typing import Callable
 
 from .llm import (
     DEFAULT_OPENAI_BASE_URL,
-    DEFAULT_OPENAI_MAX_TOKENS,
     LLMError,
     OpenAICompatibleLLM,
 )
@@ -26,6 +25,7 @@ from .llm import (
 _LOGGER = logging.getLogger(__name__)
 _UNSAFE_MODEL_MARKERS = ("abliterated", "uncensored")
 _TRANSIENT_HTTP_STATUS = {408, 409, 429, 502, 503, 504}
+DEFAULT_ROUTER_MAX_TOKENS = 1_000_000
 
 
 class RouterError(LLMError):
@@ -42,7 +42,7 @@ class ModelSpec:
     family: str
     alias_tokens: tuple[str, ...] = ()
     fallback_aliases: tuple[tuple[str, ...], ...] = ()
-    max_tokens: int = DEFAULT_OPENAI_MAX_TOKENS
+    max_tokens: int = DEFAULT_ROUTER_MAX_TOKENS
     temperature: float = 0.2
     reasoning_effort: str | None = None
     base_url: str | None = None
@@ -64,7 +64,7 @@ class ModelSpec:
             fallback_aliases=tuple(
                 tuple(str(token).lower() for token in group) for group in aliases
             ),
-            max_tokens=int(value.get("max_tokens", DEFAULT_OPENAI_MAX_TOKENS)),
+            max_tokens=int(value.get("max_tokens", DEFAULT_ROUTER_MAX_TOKENS)),
             temperature=float(value.get("temperature", 0.2)),
             reasoning_effort=value.get("reasoning_effort"),
             base_url=value.get("base_url"),
@@ -93,7 +93,7 @@ class RouterConfig:
     max_concurrent_requests: int = 2
     retry_attempts: int = 2
     strict_models: bool = False
-    max_tokens: int = 16384
+    max_tokens: int = DEFAULT_ROUTER_MAX_TOKENS
 
     def __post_init__(self):
         if not self.base_url.startswith(("https://", "http://")):
@@ -121,39 +121,39 @@ class RouterConfig:
                 "alias_tokens": ["claude", "haiku", "5", "5"],
                 "fallback_aliases": [["anthropic", "claude", "haiku"]],
                 "family": "anthropic",
-                "max_tokens": 16384,
+                "max_tokens": DEFAULT_ROUTER_MAX_TOKENS,
                 "fallback_roles": ["deriver_escalation"],
             },
             "deriver_escalation": {
                 "model_id": "google/gemini-3.8-flash",
                 "alias_tokens": ["gemini", "3.8", "flash"],
                 "family": "google",
-                "max_tokens": 32768,
+                "max_tokens": DEFAULT_ROUTER_MAX_TOKENS,
             },
             "auditor_pool": [
                 {
                     "model_id": "qwen/qwen-3.8-flash",
                     "alias_tokens": ["qwen", "3.8", "flash"],
                     "family": "qwen",
-                    "max_tokens": 16384,
+                    "max_tokens": DEFAULT_ROUTER_MAX_TOKENS,
                 },
                 {
                     "model_id": "hy4-flash",
                     "alias_tokens": ["hy4", "flash"],
                     "family": "tencent",
-                    "max_tokens": 16384,
+                    "max_tokens": DEFAULT_ROUTER_MAX_TOKENS,
                 },
                 {
                     "model_id": "google/gemini-3.8-flash",
                     "alias_tokens": ["gemini", "3.8", "flash"],
                     "family": "google",
-                    "max_tokens": 32768,
+                    "max_tokens": DEFAULT_ROUTER_MAX_TOKENS,
                 },
                 {
                     "model_id": "deepseek-ai/deepseek-v4.1-flash-1017",
                     "alias_tokens": ["deepseek", "v4.1", "flash"],
                     "family": "deepseek",
-                    "max_tokens": 16384,
+                    "max_tokens": DEFAULT_ROUTER_MAX_TOKENS,
                 },
             ],
             "utility": {
@@ -161,7 +161,7 @@ class RouterConfig:
                 "alias_tokens": ["glm", "5.3", "flash"],
                 "fallback_aliases": [["hy4", "flash"]],
                 "family": "zhipu",
-                "max_tokens": 4096,
+                "max_tokens": DEFAULT_ROUTER_MAX_TOKENS,
                 "temperature": 0.1,
             },
         }
@@ -230,7 +230,7 @@ class RouterConfig:
             max_concurrent_requests=int(value.get("max_concurrent_requests", 2)),
             retry_attempts=int(value.get("retry_attempts", 2)),
             strict_models=bool(value.get("strict_models", False)),
-            max_tokens=int(value.get("max_tokens", 16384)),
+            max_tokens=int(value.get("max_tokens", DEFAULT_ROUTER_MAX_TOKENS)),
         )
 
     @classmethod

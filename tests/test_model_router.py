@@ -109,6 +109,25 @@ def _router(
     return router, opener_calls, calls
 
 
+def test_router_default_and_tokens_bd_config_use_one_million_output_tokens():
+    default = RouterConfig.default()
+    assert default.max_tokens == 1_000_000
+    assert all(
+        spec.max_tokens == 1_000_000
+        for specs in default.roles.values()
+        for spec in specs
+    )
+
+    config_path = Path(__file__).resolve().parents[1] / "configs" / "tokens_bd_flash.json"
+    configured = RouterConfig.load(config_path)
+    assert configured.max_tokens == 1_000_000
+    assert all(
+        spec.max_tokens == 1_000_000
+        for specs in configured.roles.values()
+        for spec in specs
+    )
+
+
 def test_model_catalog_exact_alias_and_uncensored_filter(monkeypatch):
     roles = {
         "deriver_primary": [
