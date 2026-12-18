@@ -18,6 +18,14 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _INLINE_MATH = re.compile(r"(?<!\$)\$(?!\$)([^$\n]+)(?<!\$)\$(?!\$)")
+_DOLLAR_MATH = re.compile(
+    r"(?<!\$)\$\$(.+?)\$\$(?!\$)|(?<!\$)\$(?!\$)([^$\n]+?)\$(?!\$)",
+    re.DOTALL,
+)
+_BRACKET_DISPLAY_MATH = re.compile(r"(?<!\\)\\{1,2}\[(.*?)(?<!\\)\\{1,2}\]", re.DOTALL)
+_BRACKET_INLINE_MATH = re.compile(r"(?<!\\)\\{1,2}\((.*?)(?<!\\)\\{1,2}\)", re.DOTALL)
+_CODE_SPAN = re.compile(r"(```[\s\S]*?```|`[^`\n]*`)")
+_EMBEDDED_HEADING = re.compile(r"(?<=\S)[ \t]+(?=#{1,6}\s)")
 _TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$")
 _STRUCTURED_CHECKPOINT = re.compile(
     r"```checkpoint\s*\n(.*?)```", re.DOTALL | re.IGNORECASE
@@ -55,10 +63,46 @@ def _content_and_checkpoint(text: str) -> tuple[str, dict | None]:
     return source.strip(), checkpoint
 
 
+def _normalize_math_escapes(text: str) -> str:
+    def unescape_commands(expression: str) -> str:
+        return re.sub(
+            r"\\\\(?=[A-Za-z!,:;|{}])",
+            lambda _match: "\\",
+            expression,
+        )
+
+    def normalize_math(source: str) -> str:
+        source = _BRACKET_DISPLAY_MATH.sub(
+            lambda match: "$$" + unescape_commands(match.group(1)).strip() + "$$",
+            source,
+        )
+        source = _BRACKET_INLINE_MATH.sub(
+            lambda match: "$" + unescape_commands(match.group(1)) + "$",
+            source,
+        )
+        return _DOLLAR_MATH.sub(
+            lambda match: (
+                "$$" + unescape_commands(match.group(1)) + "$$"
+                if match.group(1) is not None
+                else "$" + unescape_commands(match.group(2)) + "$"
+            ),
+            source,
+        )
+
+    parts = _CODE_SPAN.split(text)
+    return "".join(part if index % 2 else normalize_math(part) for index, part in enumerate(parts))
+
+
 def _normalize_step_markdown(text: str) -> str:
     """Normalize LLM markdown structure without parsing or rewriting math contents."""
     source = (text or "").replace("\r\n", "\n").replace("\r", "\n")
     source = source.replace(r"\slashed", r"\not\!")
+    source = _normalize_math_escapes(source)
+    code_parts = _CODE_SPAN.split(source)
+    source = "".join(
+        part if index % 2 else _EMBEDDED_HEADING.sub("\n", part)
+        for index, part in enumerate(code_parts)
+    )
     lines = source.split("\n")
     normalized = []
     index = 0
@@ -184,10 +228,6 @@ def _paper_steps(result: AutonomousResult, accepted_children: dict | None = None
                 ),
                 None,
             ) if accepted_attempt else None
-            minor_match = re.search(r"(?im)^MINOR:\s*(.+)$", audit_text or "")
-            if minor_match and minor_match.group(1).strip().lower() not in ("none", "n/a"):
-                minor_parts = [part for part in minor_match.group(1).split(";") if part.strip()]
-                minors = max(minors, len(minor_parts))
             output.append(
                 {
                     "id": node_key,
@@ -278,11 +318,20 @@ def _compact_run_data(result: AutonomousResult, accepted_children: dict | None) 
             "status": attempt.status,
             "verdict": attempt.verdict,
             "diagnostic": attempt.diagnostic,
+            "faithfulness_label": attempt.faithfulness_label,
+            "error_category": attempt.error_category,
+            "contradiction_quote": attempt.contradiction_quote,
+            "truncated": attempt.truncated,
             "audit_response": attempt.audit_response,
             "deterministic_checks": attempt.deterministic_checks,
             "model_telemetry": attempt.model_telemetry,
         }
-        if attempt.status in ("rejected", "hygiene_rejected", "deterministic_rejection"):
+        if attempt.status in (
+            "rejected",
+            "hygiene_rejected",
+            "deterministic_rejection",
+            "truncated_rejected",
+        ):
             row["proposal"] = attempt.proposal
         else:
             row["accepted_step"] = _stable_id(node_id)
@@ -359,13 +408,32 @@ def _html_report(result: AutonomousResult, accepted_children: dict | None) -> st
         audits = []
         checkpoints = []
         for attempt in node_attempts:
-            if attempt.status in ("rejected", "hygiene_rejected", "deterministic_rejection"):
+            tags = []
+            if getattr(attempt, "faithfulness_label", None) is not None:
+                tags.append(f"faithfulness={attempt.faithfulness_label}")
+            if getattr(attempt, "error_category", None):
+                tags.append(f"category={attempt.error_category}")
+            if getattr(attempt, "truncated", False):
+                tags.append("truncated=true")
+            tag_markup = (
+                "<p><strong>Tags:</strong> " + html.escape(", ".join(tags)) + "</p>"
+                if tags
+                else ""
+            )
+            if attempt.status in (
+                "rejected",
+                "hygiene_rejected",
+                "deterministic_rejection",
+                "truncated_rejected",
+            ):
                 audits.append(
                     '<article class="audit-card"><h4>'
                     + html.escape(f"Attempt {attempt.attempt}: {attempt.status}")
                     + "</h4><p><strong>Verdict:</strong> "
                     + html.escape(attempt.verdict or "not recorded")
-                    + "</p><h5>Diagnostic</h5><pre>"
+                    + "</p>"
+                    + tag_markup
+                    + "<h5>Diagnostic</h5><pre>"
                     + html.escape(attempt.diagnostic or "None")
                     + "</pre><h5>Auditor response</h5><pre>"
                     + html.escape(attempt.audit_response or "No audit response recorded.")
@@ -377,7 +445,9 @@ def _html_report(result: AutonomousResult, accepted_children: dict | None) -> st
                 audits.append(
                     '<article class="audit-card"><h4>Accepted attempt '
                     + str(attempt.attempt)
-                    + '</h4><p><a href="#'
+                    + "</h4>"
+                    + tag_markup
+                    + '<p><a href="#'
                     + html.escape(step["anchor"], quote=True)
                     + '">View accepted derivation</a></p><h5>Auditor response</h5><pre>'
                     + html.escape(attempt.audit_response or "No audit response recorded.")
@@ -575,7 +645,15 @@ pre {{
   padding-left: 1rem;
   color: var(--muted);
 }}
-.math-display {{ overflow-x: auto; }}
+.math-inline {{
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  vertical-align: middle;
+  white-space: nowrap;
+}}
+.math-inline .katex {{ white-space: nowrap; }}
+.math-display {{ display: block; max-width: 100%; overflow-x: auto; }}
 .toolbar .status {{ margin-left: auto; color: var(--muted); }}
 [hidden] {{ display: none !important; }}
 @media (max-width: 850px) {{
@@ -911,7 +989,12 @@ def _render_report(result: AutonomousResult, accepted_children: dict | None = No
                 "",
             ]
         )
-        if attempt.status in ("rejected", "hygiene_rejected", "deterministic_rejection"):
+        if attempt.status in (
+            "rejected",
+            "hygiene_rejected",
+            "deterministic_rejection",
+            "truncated_rejected",
+        ):
             sections.extend(["Rejected proposal:", "", attempt.proposal, ""])
         else:
             sections.extend([f"Accepted proposal: see accepted derivation for `{title_id}`.", ""])
@@ -1032,7 +1115,12 @@ def _render_steps_report(result: AutonomousResult, accepted_children: dict | Non
                     "",
                 ]
             )
-            if attempt.status in ("rejected", "hygiene_rejected", "deterministic_rejection"):
+            if attempt.status in (
+                "rejected",
+                "hygiene_rejected",
+                "deterministic_rejection",
+                "truncated_rejected",
+            ):
                 sections.extend(
                     [
                         "#### Rejected proposal",

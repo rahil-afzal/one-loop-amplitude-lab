@@ -145,7 +145,15 @@ def test_derive_cli_runs_scripted_offline_workflow(monkeypatch, tmp_path, capsys
         "beta_c4 = -3*c4**2/(16*pi**2)\n"
         "```\n"
     )
-    audit = "VERDICT: ACCEPT\nPREVIOUS: none\nBLOCKING: none\nMINOR: none\nINVALIDATE: none\n"
+    audit = json.dumps(
+        {
+            "verdict": "ACCEPT",
+            "faithfulness_label": 1,
+            "error_category": None,
+            "contradiction_quote": None,
+            "feedback": "",
+        }
+    )
     derivation = ScriptedLLM([plan, good])
     auditor = ScriptedLLM([audit])
     class ScriptedRouter:
@@ -251,6 +259,35 @@ def test_report_markdown_sanitizes_math_tables_and_headings():
     assert "\n$$\nx_2\n$$" in normalized
 
 
+def test_report_markdown_repairs_double_escaped_math():
+    from amplitude_lab.workflows.reporting import _normalize_step_markdown
+
+    text = (
+        "Fields are Dirac rather than scalar fields. ##### On-shell conditions "
+        "and external states\n"
+        r"Inline $\\mu\\frac{dg}{d\\mu}=0$ and \\(\\epsilon\\to0\\)."
+        "\n"
+        r"\\["
+        "\n"
+        r"\\boxed{\\beta(g)=-2\\epsilon g+\\frac{3g^2}{16\\pi^2}+O(g^3)}"
+        "\n"
+        r"\\]"
+        "\n"
+        r"Code stays literal: `$\\beta$`."
+    )
+    normalized = _normalize_step_markdown(text)
+
+    assert "\n###### On-shell conditions and external states" in normalized
+    assert r"$\mu\frac{dg}{d\mu}=0$" in normalized
+    assert r"$\epsilon\to0$" in normalized
+    assert (
+        r"$$" + "\n"
+        r"\boxed{\beta(g)=-2\epsilon g+\frac{3g^2}{16\pi^2}+O(g^3)}"
+        "\n$$"
+    ) in normalized
+    assert r"`$\\beta$`" in normalized
+
+
 def test_readable_markdown_formats_slash_notation_and_removes_machine_blocks():
     from types import SimpleNamespace
 
@@ -350,3 +387,5 @@ def test_html_audit_content_is_escaped_in_pre_not_rendered_as_markdown():
     assert 'data-heading="final"' in rendered
     assert 'data-toc-label="final"' in rendered
     assert 'renderMarkdown(step.id + ": " + step.goal, heading, true)' in rendered
+    assert ".math-inline {\n  display: inline-block;" in rendered
+    assert ".math-display { display: block;" in rendered

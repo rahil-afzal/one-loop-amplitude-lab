@@ -1,59 +1,61 @@
 {
-  "base_url": "https://tokens.bd/v1",
+  "base_url": "https://api.tokens.bd/v1",
   "api_key_env": "OPENAI_API_KEY",
   "timeout_s": 180,
-  "max_tokens": 1000000,
+  "max_tokens": 65536,
+  "context_window": 1000000,
   "max_concurrent_requests": 2,
   "retry_attempts": 2,
   "strict_models": false,
   "roles": {
     "deriver_primary": {
-      "model_id": "claude-haiku-5-5",
-      "alias_tokens": ["claude", "haiku", "5", "5"],
-      "fallback_aliases": [["anthropic", "claude", "haiku"]],
-      "family": "anthropic",
-      "max_tokens": 1000000,
-      "fallback_roles": ["deriver_escalation"]
+      "model_id": "google/gemini-3.8-flash",
+      "alias_tokens": ["google", "gemini", "3.8", "flash"],
+      "family": "google",
+      "max_tokens": 65536,
+      "context_window": 1000000,
+      "thinking": true
     },
     "deriver_escalation": {
-      "model_id": "google/gemini-3.8-flash",
-      "alias_tokens": ["gemini", "3.8", "flash"],
-      "family": "google",
-      "max_tokens": 1000000
+      "model_id": "deepseek/deepseek-v4.1-flash-1214",
+      "alias_tokens": ["deepseek", "v4.1", "flash", "1214"],
+      "family": "deepseek",
+      "max_tokens": 131072,
+      "context_window": 1000000,
+      "thinking": true
     },
     "auditor_pool": [
+      {
+        "model_id": "claude-haiku-5-5",
+        "alias_tokens": ["claude", "haiku", "5", "5"],
+        "fallback_aliases": [["anthropic", "claude", "haiku"]],
+        "family": "anthropic",
+        "max_tokens": 65536,
+        "context_window": 1000000
+      },
       {
         "model_id": "qwen/qwen-3.8-flash",
         "alias_tokens": ["qwen", "3.8", "flash"],
         "family": "qwen",
-        "max_tokens": 1000000
+        "max_tokens": 65536,
+        "context_window": 1000000
       },
       {
         "model_id": "hy4-flash",
         "alias_tokens": ["hy4", "flash"],
         "family": "tencent",
-        "max_tokens": 1000000
-      },
-      {
-        "model_id": "google/gemini-3.8-flash",
-        "alias_tokens": ["gemini", "3.8", "flash"],
-        "family": "google",
-        "max_tokens": 1000000
-      },
-      {
-        "model_id": "deepseek-ai/deepseek-v4.1-flash-1017",
-        "alias_tokens": ["deepseek", "v4.1", "flash"],
-        "family": "deepseek",
-        "max_tokens": 1000000
+        "max_tokens": 65536,
+        "context_window": 1000000
       }
     ],
     "utility": {
       "model_id": "z-ai/glm-5.3-flash",
       "alias_tokens": ["glm", "5.3", "flash"],
-      "fallback_aliases": [["hy4", "flash"]],
       "family": "zhipu",
-      "max_tokens": 1000000,
-      "temperature": 0.1
+      "max_tokens": 8192,
+      "context_window": 1000000,
+      "temperature": 0.1,
+      "thinking": false
     }
   }
 }

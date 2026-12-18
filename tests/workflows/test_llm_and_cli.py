@@ -22,7 +22,7 @@ def test_compatible_provider_config_from_env(monkeypatch):
     client = llm_from_env(use_dotenv=False)
     assert isinstance(client, OpenAICompatibleLLM)
     assert client.model == "qwen/qwen-3.7-plus"
-    assert client.base_url == "https://tokens.bd/v1"
+    assert client.base_url == "https://api.tokens.bd/v1"
     assert client.timeout == 180
     assert client.stream is False
     assert client.max_tokens == DEFAULT_OPENAI_MAX_TOKENS
@@ -112,7 +112,7 @@ def test_compatible_provider_request_shape(monkeypatch):
     assert result == "derived result"
     assert seen["client"] == {
         "api_key": "secret-token",
-        "base_url": "https://tokens.bd/v1",
+        "base_url": "https://api.tokens.bd/v1",
         "timeout": 180,
         "max_retries": DEFAULT_OPENAI_MAX_RETRIES,
     }
@@ -128,6 +128,28 @@ def test_compatible_provider_request_shape(monkeypatch):
         "stream": False,
         "reasoning_effort": "high",
     }
+
+
+def test_compatible_provider_exposes_length_finish_reason(monkeypatch):
+    class Completions:
+        def create(self, **_kwargs):
+            return types.SimpleNamespace(
+                choices=[
+                    types.SimpleNamespace(
+                        message=types.SimpleNamespace(content="partial result"),
+                        finish_reason="length",
+                    )
+                ]
+            )
+
+    class Client:
+        def __init__(self, **_kwargs):
+            self.chat = types.SimpleNamespace(completions=Completions())
+
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=Client))
+    client = OpenAICompatibleLLM("secret-token", "provider/model")
+    assert client.complete("system", [{"role": "user", "text": "prompt"}]) == "partial result"
+    assert client.last_finish_reason == "length"
 
 
 def test_compatible_provider_upstream_error_has_retry_guidance(monkeypatch):
@@ -415,7 +437,7 @@ def test_compatible_provider_reports_finish_reason(monkeypatch):
         )
 
 
-def test_compatible_provider_rejects_truncated_nonempty_response(monkeypatch):
+def test_compatible_provider_exposes_truncated_nonempty_response(monkeypatch):
     class Completions:
         def create(self, **kwargs):
             return types.SimpleNamespace(
@@ -432,7 +454,8 @@ def test_compatible_provider_rejects_truncated_nonempty_response(monkeypatch):
             self.chat = types.SimpleNamespace(completions=Completions())
 
     monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=Client))
-    with pytest.raises(LLMError, match="response may be incomplete"):
-        OpenAICompatibleLLM("key", "provider/model").complete(
-            "system", [{"role": "user", "text": "prompt"}]
-        )
+    client = OpenAICompatibleLLM("key", "provider/model")
+    assert client.complete("system", [{"role": "user", "text": "prompt"}]) == (
+        "incomplete partial answer"
+    )
+    assert client.last_finish_reason == "length"

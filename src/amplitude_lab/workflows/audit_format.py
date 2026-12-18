@@ -1,119 +1,194 @@
-"""Line-based audit reply parsing and harness-owned issue ledger.
-
-The auditor replies with prefixed lines (VERDICT, PREVIOUS, BLOCKING, MINOR,
-INVALIDATE). Only BLOCKING items can reject a step; MINOR items are kept as
-polish notes. Issue ids are assigned by the harness, never trusted from the
-auditor. This module performs no physics checks.
-"""
+"""Strict JSON audit parsing and harness-owned issue ledger."""
 
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass, field
-
-_PREFIX = re.compile(
-    r"^(VERDICT|PREVIOUS|BLOCKING|MINOR|INVALIDATE|INSERT_SUBSTEP)\s*:\s*(.*)$",
-    re.IGNORECASE,
-)
-_BULLET = re.compile(r"^(?:[-*+\u2022]\s+|\d+[.)]\s+)")
-_PREVIOUS_ITEM = re.compile(
-    r"^([^\s:|]+)\s*:\s*(RESOLVED|STILL OPEN|OPEN)\s*(?::\s*(.*))?$",
-    re.IGNORECASE,
-)
 
 
 @dataclass
 class ParsedAudit:
     verdict: str = "MISSING"  # ACCEPT, REJECT, or MISSING
-    previous: list[tuple[str, str, str]] = field(default_factory=list)  # (id, status, evidence)
+    previous: list[tuple[str, str, str]] = field(default_factory=list)
     blocking: list[str] = field(default_factory=list)
     minor: list[str] = field(default_factory=list)
     invalidate: str = "none"
     insert_substep: dict | None = None
     format_errors: list[str] = field(default_factory=list)
+    faithfulness_label: int | None = None
+    error_category: str | None = None
+    contradiction_quote: str | None = None
+    feedback: str = ""
+    previous_provided: bool = False
 
 
-def _is_none(text: str) -> bool:
-    return text.strip().rstrip(".").strip().casefold() in ("", "none")
+_CORE_FIELDS = {
+    "verdict",
+    "faithfulness_label",
+    "error_category",
+    "contradiction_quote",
+    "feedback",
+}
+_OPTIONAL_FIELDS = {"previous", "minor", "invalidate", "insert_substep"}
+_CATEGORIES = (
+    "instruction_following",
+    "strong_prior",
+    "calculation",
+    "conceptual",
+)
+_INSERTION_KEYS = {"id", "goal", "depends_on"}
+
+
+def _parse_previous(raw, errors: list[str]) -> list[tuple[str, str, str]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        errors.append("previous must be a list of [id, status, evidence] rows")
+        return []
+    rows: list[tuple[str, str, str]] = []
+    for item in raw:
+        if (
+            not isinstance(item, (list, tuple))
+            or len(item) != 3
+            or not all(isinstance(part, str) for part in item)
+        ):
+            errors.append("each previous entry must be [id, status, evidence] strings")
+            return []
+        issue_id, status, evidence = item
+        normalized = status.strip().upper()
+        if normalized not in ("OPEN", "RESOLVED"):
+            errors.append("previous status must be OPEN or RESOLVED")
+            return []
+        rows.append((issue_id.strip(), normalized, evidence))
+    return rows
+
+
+def _parse_insert_substep(raw, errors: list[str]) -> dict | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        errors.append("insert_substep must be a JSON object or null")
+        return None
+    if set(raw) != _INSERTION_KEYS:
+        errors.append("insert_substep must contain exactly id, goal, depends_on")
+        return None
+    if (
+        not isinstance(raw["id"], str)
+        or not raw["id"].strip()
+        or not isinstance(raw["goal"], str)
+        or not raw["goal"].strip()
+        or not isinstance(raw["depends_on"], list)
+        or any(not isinstance(dep, str) for dep in raw["depends_on"])
+    ):
+        errors.append("insert_substep has invalid id, goal, or depends_on")
+        return None
+    return {"id": raw["id"], "goal": raw["goal"], "depends_on": list(raw["depends_on"])}
 
 
 def parse_audit(text: str) -> ParsedAudit:
-    """Parse a line-based audit reply. Unknown lines continue the previous item."""
+    """Parse exactly one strict JSON audit object with the five core fields.
+
+    Optional ``previous``, ``minor``, ``invalidate``, and ``insert_substep`` keys
+    are accepted when supplied; they are never required and add no prose.
+    """
     parsed = ParsedAudit()
-    section = None
-    invalidate_count = 0
-    insertion_count = 0
-    for raw_line in (text or "").replace("\r\n", "\n").split("\n"):
-        line = raw_line.replace("**", "").replace("__", "").strip()
-        line = _BULLET.sub("", line).strip()
-        if not line:
-            section = None
-            continue
-        match = _PREFIX.match(line)
-        if match:
-            key, value = match.group(1).upper(), match.group(2).strip()
-            section = key
-            if key == "VERDICT":
-                word = value.split()[0].upper() if value.split() else ""
-                parsed.verdict = word if word in ("ACCEPT", "REJECT") else "MISSING"
-            elif key == "INVALIDATE":
-                invalidate_count += 1
-                if invalidate_count > 1:
-                    parsed.format_errors.append("duplicate INVALIDATE field")
-                parsed.invalidate = "none" if _is_none(value) else value
-            elif key == "INSERT_SUBSTEP":
-                insertion_count += 1
-                if insertion_count > 1:
-                    parsed.format_errors.append("duplicate INSERT_SUBSTEP field")
-                try:
-                    insertion = json.loads(value)
-                except (json.JSONDecodeError, TypeError):
-                    insertion = None
-                if (
-                    not isinstance(insertion, dict)
-                    or set(insertion) - {"id", "goal", "depends_on"}
-                    or not isinstance(insertion.get("id"), str)
-                    or not isinstance(insertion.get("goal"), str)
-                    or ("depends_on" in insertion and not isinstance(insertion["depends_on"], list))
-                ):
-                    parsed.format_errors.append("malformed INSERT_SUBSTEP object")
-                else:
-                    parsed.insert_substep = insertion
-            elif key == "PREVIOUS" and not _is_none(value):
-                _add_previous(parsed, value)
-            elif key == "BLOCKING" and not _is_none(value):
-                parsed.blocking.append(value)
-            elif key == "MINOR" and not _is_none(value):
-                parsed.minor.append(value)
-            continue
-        # Continuation of the previous item (blocking/minor/previous lists only).
-        if section == "BLOCKING" and parsed.blocking:
-            parsed.blocking[-1] += " " + line
-        elif section == "MINOR" and parsed.minor:
-            parsed.minor[-1] += " " + line
-        elif section == "PREVIOUS" and parsed.previous:
-            issue_id, status, evidence = parsed.previous[-1]
-            parsed.previous[-1] = (issue_id, status, (evidence + " " + line).strip())
+
+    def unique_object(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError(f"duplicate JSON key {key!r}")
+            value[key] = item
+        return value
+
+    try:
+        value = json.loads(text, object_pairs_hook=unique_object)
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        parsed.format_errors.append(f"invalid audit JSON: {exc}")
+        return parsed
+    if not isinstance(value, dict):
+        parsed.format_errors.append("audit JSON must be an object")
+        return parsed
+    missing = sorted(_CORE_FIELDS - set(value))
+    extra = sorted(set(value) - (_CORE_FIELDS | _OPTIONAL_FIELDS))
+    if missing:
+        parsed.format_errors.append("missing fields: " + ", ".join(missing))
+    if extra:
+        parsed.format_errors.append("unexpected fields: " + ", ".join(extra))
+    if parsed.format_errors:
+        return parsed
+
+    if value["verdict"] not in ("ACCEPT", "REJECT"):
+        parsed.format_errors.append("verdict must be ACCEPT or REJECT")
+    if type(value["faithfulness_label"]) is not int or value["faithfulness_label"] not in (0, 1, 2):
+        parsed.format_errors.append("faithfulness_label must be 0, 1, or 2")
+    category = value["error_category"]
+    if category is not None and (not isinstance(category, str) or category not in _CATEGORIES):
+        parsed.format_errors.append("invalid error_category")
+    if value["contradiction_quote"] is not None and not isinstance(
+        value["contradiction_quote"], str
+    ):
+        parsed.format_errors.append("contradiction_quote must be a string or null")
+    if not isinstance(value["feedback"], str):
+        parsed.format_errors.append("feedback must be a string")
+
+    parsed.previous_provided = "previous" in value
+    parsed.previous = _parse_previous(value.get("previous"), parsed.format_errors)
+    minor = value.get("minor", [])
+    if not isinstance(minor, list) or any(not isinstance(item, str) for item in minor):
+        parsed.format_errors.append("minor must be a list of strings")
+    else:
+        parsed.minor = list(minor)
+    invalidate = value.get("invalidate", "none")
+    if not isinstance(invalidate, str):
+        parsed.format_errors.append("invalidate must be a string")
+    else:
+        parsed.invalidate = invalidate.strip() or "none"
+    parsed.insert_substep = _parse_insert_substep(
+        value.get("insert_substep"), parsed.format_errors
+    )
+    if parsed.format_errors:
+        return parsed
+
+    parsed.verdict = value["verdict"]
+    parsed.faithfulness_label = value["faithfulness_label"]
+    parsed.error_category = value["error_category"]
+    parsed.contradiction_quote = value["contradiction_quote"]
+    parsed.feedback = value["feedback"]
+    if parsed.faithfulness_label == 2 and not (
+        parsed.contradiction_quote and parsed.contradiction_quote.strip()
+    ):
+        parsed.format_errors.append(
+            "faithfulness_label 2 requires a non-empty contradiction_quote"
+        )
+    if parsed.verdict == "REJECT" and parsed.feedback.strip():
+        parsed.blocking.append(parsed.feedback.strip())
     return parsed
 
 
-def _add_previous(parsed: ParsedAudit, value: str) -> None:
-    match = _PREVIOUS_ITEM.match(value)
-    if match is None:
-        return
-    status = "RESOLVED" if match.group(2).upper() == "RESOLVED" else "OPEN"
-    evidence = (match.group(3) or "").strip()
-    parsed.previous.append((match.group(1).strip(), status, evidence))
-
-
 def decide(parsed: ParsedAudit) -> str:
-    """Decision table: ACCEPT, REJECT, or CONTRADICTORY (re-audit the same proposal)."""
+    """Validate verdict semantics after the strict JSON shape has been parsed."""
     if parsed.format_errors:
         return "CONTRADICTORY"
-    if parsed.verdict == "ACCEPT" and not parsed.blocking:
+    if parsed.faithfulness_label == 2 and parsed.contradiction_quote:
+        if not parsed.blocking:
+            parsed.blocking.append(parsed.contradiction_quote)
+        return "REJECT"
+    if (
+        parsed.verdict == "ACCEPT"
+        and parsed.faithfulness_label == 1
+        and parsed.error_category is None
+        and parsed.contradiction_quote is None
+        and not parsed.blocking
+    ):
         return "ACCEPT"
-    if parsed.verdict == "REJECT" and parsed.blocking:
+    if parsed.verdict == "REJECT" and (
+        parsed.blocking
+        or parsed.faithfulness_label == 0
+        or parsed.error_category is not None
+    ):
+        if not parsed.blocking:
+            parsed.blocking.append(parsed.feedback.strip() or "Audit could not verify the step.")
         return "REJECT"
     return "CONTRADICTORY"
 
@@ -164,7 +239,7 @@ class IssueLedger:
                 self.minor.append(item)
 
     def apply_previous(self, previous: list[tuple[str, str, str]]) -> list[str]:
-        """Update from PREVIOUS lines. Returns ids the auditor did not mention."""
+        """Update from PREVIOUS rows. Returns ids the auditor did not mention."""
         mentioned = set()
         for auditor_id, status, _evidence in previous:
             issue = self.issues.get(auditor_id.strip().upper())

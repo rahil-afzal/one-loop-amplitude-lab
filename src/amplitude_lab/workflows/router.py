@@ -24,8 +24,29 @@ from .llm import (
 
 _LOGGER = logging.getLogger(__name__)
 _UNSAFE_MODEL_MARKERS = ("abliterated", "uncensored")
+_TOKEN_LIMIT_MARKERS = (
+    "max_tokens",
+    "max tokens",
+    "max_output_tokens",
+    "context length",
+    "context_length",
+    "context window",
+    "maximum context",
+    "token limit",
+    "tokens limit",
+    "too many tokens",
+    "length limit",
+    "too long",
+)
+
+
+def _is_token_limit_error(exc: Exception) -> bool:
+    message = str(exc).lower()
+    return any(marker in message for marker in _TOKEN_LIMIT_MARKERS)
 _TRANSIENT_HTTP_STATUS = {408, 409, 429, 502, 503, 504}
-DEFAULT_ROUTER_MAX_TOKENS = 1_000_000
+DEFAULT_ROUTER_MAX_TOKENS = 65_536
+DEFAULT_CONTEXT_WINDOW = 1_000_000
+DEFAULT_GATEWAY_URL = "https://api.tokens.bd/v1"
 
 
 class RouterError(LLMError):
@@ -49,6 +70,8 @@ class ModelSpec:
     api_key_env: str | None = None
     fallback_roles: tuple[str, ...] = ()
     allow_uncensored: bool = False
+    context_window: int = DEFAULT_CONTEXT_WINDOW
+    thinking: bool = False
 
     @classmethod
     def from_dict(cls, value: dict) -> ModelSpec:
@@ -71,6 +94,8 @@ class ModelSpec:
             api_key_env=value.get("api_key_env"),
             fallback_roles=tuple(value.get("fallback_roles", ())),
             allow_uncensored=bool(value.get("allow_uncensored", False)),
+            context_window=int(value.get("context_window", DEFAULT_CONTEXT_WINDOW)),
+            thinking=bool(value.get("thinking", False)),
         )
 
     def __post_init__(self):
@@ -80,6 +105,8 @@ class ModelSpec:
             raise ValueError(f"family is required for model {self.model_id!r}")
         if self.max_tokens < 1:
             raise ValueError(f"max_tokens must be positive for model {self.model_id!r}")
+        if self.context_window < 1:
+            raise ValueError(f"context_window must be positive for model {self.model_id!r}")
         if self.temperature < 0:
             raise ValueError(f"temperature cannot be negative for model {self.model_id!r}")
 
@@ -94,6 +121,7 @@ class RouterConfig:
     retry_attempts: int = 2
     strict_models: bool = False
     max_tokens: int = DEFAULT_ROUTER_MAX_TOKENS
+    context_window: int = DEFAULT_CONTEXT_WINDOW
 
     def __post_init__(self):
         if not self.base_url.startswith(("https://", "http://")):
@@ -104,6 +132,8 @@ class RouterConfig:
             raise ValueError("retry_attempts cannot be negative")
         if self.timeout_s <= 0:
             raise ValueError("timeout_s must be positive")
+        if self.context_window <= 0:
+            raise ValueError("context_window must be positive")
         for role in ("deriver_primary", "deriver_escalation", "auditor_pool", "utility"):
             if not self.roles.get(role):
                 raise ValueError(f"router config is missing required role {role!r}")
@@ -113,56 +143,51 @@ class RouterConfig:
         base_url = (
             os.environ.get("OPENAI_BASE_URL")
             or os.environ.get("TOKENS_BD_BASE_URL")
-            or DEFAULT_OPENAI_BASE_URL
+            or DEFAULT_GATEWAY_URL
         )
         defaults = {
             "deriver_primary": {
-                "model_id": "claude-haiku-5-5",
-                "alias_tokens": ["claude", "haiku", "5", "5"],
-                "fallback_aliases": [["anthropic", "claude", "haiku"]],
-                "family": "anthropic",
-                "max_tokens": DEFAULT_ROUTER_MAX_TOKENS,
-                "fallback_roles": ["deriver_escalation"],
+                "model_id": "google/gemini-3.8-flash",
+                "alias_tokens": ["google", "gemini", "3.8", "flash"],
+                "family": "google",
+                "max_tokens": 65536,
+                "thinking": True,
             },
             "deriver_escalation": {
-                "model_id": "google/gemini-3.8-flash",
-                "alias_tokens": ["gemini", "3.8", "flash"],
-                "family": "google",
-                "max_tokens": DEFAULT_ROUTER_MAX_TOKENS,
+                "model_id": "deepseek/deepseek-v4.1-flash-1214",
+                "alias_tokens": ["deepseek", "v4.1", "flash", "1214"],
+                "family": "deepseek",
+                "max_tokens": 131072,
+                "thinking": True,
             },
             "auditor_pool": [
+                {
+                    "model_id": "claude-haiku-5-5",
+                    "alias_tokens": ["claude", "haiku", "5", "5"],
+                    "fallback_aliases": [["anthropic", "claude", "haiku"]],
+                    "family": "anthropic",
+                    "max_tokens": 65536,
+                },
                 {
                     "model_id": "qwen/qwen-3.8-flash",
                     "alias_tokens": ["qwen", "3.8", "flash"],
                     "family": "qwen",
-                    "max_tokens": DEFAULT_ROUTER_MAX_TOKENS,
+                    "max_tokens": 65536,
                 },
                 {
                     "model_id": "hy4-flash",
                     "alias_tokens": ["hy4", "flash"],
                     "family": "tencent",
-                    "max_tokens": DEFAULT_ROUTER_MAX_TOKENS,
-                },
-                {
-                    "model_id": "google/gemini-3.8-flash",
-                    "alias_tokens": ["gemini", "3.8", "flash"],
-                    "family": "google",
-                    "max_tokens": DEFAULT_ROUTER_MAX_TOKENS,
-                },
-                {
-                    "model_id": "deepseek-ai/deepseek-v4.1-flash-1017",
-                    "alias_tokens": ["deepseek", "v4.1", "flash"],
-                    "family": "deepseek",
-                    "max_tokens": DEFAULT_ROUTER_MAX_TOKENS,
+                    "max_tokens": 65536,
                 },
             ],
             "utility": {
                 "model_id": "z-ai/glm-5.3-flash",
                 "alias_tokens": ["glm", "5.3", "flash"],
-                "fallback_aliases": [["hy4", "flash"]],
                 "family": "zhipu",
-                "max_tokens": DEFAULT_ROUTER_MAX_TOKENS,
+                "max_tokens": 8192,
                 "temperature": 0.1,
+                "thinking": False,
             },
         }
         for role, name in (
@@ -177,7 +202,6 @@ class RouterConfig:
                 "TOKENS_BD_AUDITOR_1_MODEL",
                 "TOKENS_BD_AUDITOR_2_MODEL",
                 "TOKENS_BD_AUDITOR_3_MODEL",
-                "TOKENS_BD_AUDITOR_4_MODEL",
             )
         ):
             if os.environ.get(name):
@@ -187,6 +211,7 @@ class RouterConfig:
                 "base_url": base_url,
                 "api_key_env": "OPENAI_API_KEY",
                 "roles": defaults,
+                "context_window": DEFAULT_CONTEXT_WINDOW,
             }
         )
 
@@ -211,6 +236,9 @@ class RouterConfig:
             specs = raw_roles[role]
             if index is None and isinstance(specs, dict):
                 specs["model_id"] = model_id
+            elif index is None and isinstance(specs, list) and specs:
+                if isinstance(specs[0], dict):
+                    specs[0]["model_id"] = model_id
             elif isinstance(specs, list) and index < len(specs) and isinstance(specs[index], dict):
                 specs[index]["model_id"] = model_id
         roles = {}
@@ -231,6 +259,7 @@ class RouterConfig:
             retry_attempts=int(value.get("retry_attempts", 2)),
             strict_models=bool(value.get("strict_models", False)),
             max_tokens=int(value.get("max_tokens", DEFAULT_ROUTER_MAX_TOKENS)),
+            context_window=int(value.get("context_window", DEFAULT_CONTEXT_WINDOW)),
         )
 
     @classmethod
@@ -256,6 +285,7 @@ class RoutedCompletion:
     text: str
     telemetry: dict
     attempts: list[dict] = field(default_factory=list)
+    truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -345,15 +375,11 @@ class ModelRouter:
 
     @staticmethod
     def _is_safe_candidate(spec: ModelSpec, model_id: str) -> bool:
-        if spec.allow_uncensored or any(
-            marker in spec.model_id.lower() for marker in _UNSAFE_MODEL_MARKERS
-        ):
-            return True
         return not any(marker in model_id.lower() for marker in _UNSAFE_MODEL_MARKERS)
 
     def _resolve_spec(self, spec: ModelSpec, model_ids: list[str]) -> ModelSpec | None:
         exact = next((item for item in model_ids if item.lower() == spec.model_id.lower()), None)
-        if exact:
+        if exact and self._is_safe_candidate(spec, exact):
             return ModelSpec(
                 **{**spec.__dict__, "model_id": exact}
             )
@@ -401,26 +427,6 @@ class ModelRouter:
 
             self.resolved_roles = resolved
             self._unresolved_specs = unresolved
-            missing_roles = [role for role in self.config.roles if not resolved.get(role)]
-            if missing_roles and not strict:
-                available = [
-                    model
-                    for role_specs in resolved.values()
-                    for model in role_specs
-                ]
-                for role in missing_roles:
-                    requested_family = self.config.roles[role][0].family
-                    fallback = next(
-                        (model for model in available if model.family != requested_family), None
-                    )
-                    if fallback:
-                        self.resolved_roles[role] = (fallback,)
-                        message = (
-                            f"{role}: unavailable; falling back to {fallback.model_id!r} "
-                            f"({fallback.family})"
-                        )
-                        self.resolution_messages.append(message)
-                        _LOGGER.warning(message)
             if strict and unresolved:
                 self._raise_unresolved(unresolved)
             return self.resolved_roles
@@ -447,6 +453,8 @@ class ModelRouter:
         candidates = list(self.resolved_roles.get(role, ()))
         for spec in self.config.roles.get(role, ()):
             for fallback_role in spec.fallback_roles:
+                if fallback_role == "utility" and role != "utility":
+                    continue
                 candidates.extend(self.resolved_roles.get(fallback_role, ()))
         unique = []
         seen = set()
@@ -502,31 +510,43 @@ class ModelRouter:
         avoid_families: set[str] | None = None,
         escalated: bool = False,
         consensus_used: bool = False,
+        max_tokens: int | None = None,
+        preferred_family: str | None = None,
     ) -> RoutedCompletion:
         token_callback = on_token or (lambda _token: None)
         candidates = self._candidates(role, avoid_families)
+        if preferred_family:
+            candidates.sort(key=lambda spec: spec.family.lower() != preferred_family.lower())
         telemetry = []
         failed_model = None
         for spec in candidates:
             api_key = self._api_key(spec)
-            client = self._client_factory(
-                api_key=api_key,
-                model=spec.model_id,
-                base_url=self._base_url(spec),
-                temperature=spec.temperature,
-                timeout=self.config.timeout_s,
-                stream=True,
-                max_tokens=spec.max_tokens,
-                reasoning_effort=spec.reasoning_effort,
-                max_retries=0,
-                stream_retries=0,
-            )
-            for retry_index in range(self.config.retry_attempts + 1):
+            requested_tokens = spec.max_tokens if max_tokens is None else max_tokens
+            if requested_tokens < 1:
+                raise RouterError("max_tokens must be positive.")
+            requested_tokens = min(requested_tokens, spec.context_window - 1)
+            retry_index = 0
+            clamp_attempted = False
+            while True:
+                client = self._client_factory(
+                    api_key=api_key,
+                    model=spec.model_id,
+                    base_url=self._base_url(spec),
+                    temperature=spec.temperature,
+                    timeout=self.config.timeout_s,
+                    stream=True,
+                    max_tokens=requested_tokens,
+                    reasoning_effort=spec.reasoning_effort
+                    or ("medium" if spec.thinking else None),
+                    max_retries=0,
+                    stream_retries=0,
+                )
                 started = time.perf_counter()
                 try:
                     with self._request_gate:
                         text = client.complete_stream(system, messages, token_callback)
                     usage = getattr(client, "last_usage", {}) or {}
+                    truncated = getattr(client, "last_finish_reason", None) == "length"
                     item = {
                         "role": role,
                         "model_id": spec.model_id,
@@ -538,9 +558,12 @@ class ModelRouter:
                         "input_tokens": usage.get("input_tokens"),
                         "output_tokens": usage.get("output_tokens"),
                         "latency_s": round(time.perf_counter() - started, 6),
+                        "max_tokens": requested_tokens,
+                        "context_window": spec.context_window,
+                        "truncated": truncated,
                     }
                     telemetry.append(item)
-                    return RoutedCompletion(text, item, telemetry)
+                    return RoutedCompletion(text, item, telemetry, truncated)
                 except LLMError as exc:
                     latency = round(time.perf_counter() - started, 6)
                     status = getattr(exc, "status_code", None)
@@ -562,18 +585,31 @@ class ModelRouter:
                         "provider_retry": retry_index,
                         "error": str(exc),
                         "status_code": status,
+                        "max_tokens": requested_tokens,
+                        "context_window": spec.context_window,
+                        "truncated": False,
                     }
                     telemetry.append(failed_attempt)
+                    if status == 400:
+                        if (
+                            not clamp_attempted
+                            and requested_tokens > 1
+                            and _is_token_limit_error(exc)
+                        ):
+                            requested_tokens = max(1, requested_tokens // 2)
+                            clamp_attempted = True
+                            continue
+                        failed_model = spec.model_id
+                        break
                     if retryable and retry_index < self.config.retry_attempts:
                         delay = min(2**retry_index, 16) * self._jitter(0.75, 1.25)
                         self._sleep(delay)
+                        retry_index += 1
                         continue
                     if should_failover:
                         failed_model = spec.model_id
                         break
                     raise RouterError(str(exc), telemetry) from None
-            else:
-                continue
             continue
         tried = ", ".join(item["model_id"] for item in telemetry)
         raise RouterError(

@@ -14,7 +14,8 @@
     "check_crossing_A1",
     "check_crossing_A12",
     "check_amplitude_rg_invariance",
-    "check_dimensional_consistency"
+    "check_dimensional_consistency",
+    "check_intermediate_consistency"
   ],
   "mandelstam_sum": "0",
   "crossing": "A1: all permutations; A12: s<->u",

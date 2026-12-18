@@ -86,6 +86,7 @@ def _router(
         def __init__(self, **kwargs):
             self.model_id = kwargs["model"]
             self.last_usage = {}
+            self.last_finish_reason = None
 
         def complete_stream(self, _system, _messages, _on_token):
             calls.append(self.model_id)
@@ -94,6 +95,8 @@ def _router(
             response = completions.get(self.model_id, "ok") if completions else "ok"
             if isinstance(response, list):
                 response = response.pop(0)
+            if isinstance(response, tuple):
+                response, self.last_finish_reason = response
             if isinstance(response, Exception):
                 raise response
             self.last_usage = {"input_tokens": 12, "output_tokens": 5}
@@ -109,20 +112,37 @@ def _router(
     return router, opener_calls, calls
 
 
-def test_router_default_and_tokens_bd_config_use_one_million_output_tokens():
+def test_router_default_and_tokens_bd_config_separate_context_and_output_tokens():
     default = RouterConfig.default()
-    assert default.max_tokens == 1_000_000
-    assert all(
-        spec.max_tokens == 1_000_000
-        for specs in default.roles.values()
-        for spec in specs
+    assert default.max_tokens == 65_536
+    assert default.context_window == 1_000_000
+    expected_deepseek = "deepseek/deepseek-v4.1-flash-1214"
+    assert default.roles["deriver_primary"][0].model_id == "google/gemini-3.8-flash"
+    assert default.roles["deriver_primary"][0].max_tokens == 65_536
+    assert default.roles["deriver_primary"][0].thinking is True
+    assert default.roles["deriver_escalation"][0].model_id == expected_deepseek
+    assert default.roles["deriver_escalation"][0].max_tokens == 131_072
+    assert default.roles["deriver_escalation"][0].alias_tokens == (
+        "deepseek",
+        "v4.1",
+        "flash",
+        "1214",
     )
+    assert [spec.family for spec in default.roles["auditor_pool"]] == [
+        "anthropic",
+        "qwen",
+        "tencent",
+    ]
+    assert default.roles["utility"][0].model_id == "z-ai/glm-5.3-flash"
+    assert default.roles["utility"][0].max_tokens == 8192
 
     config_path = Path(__file__).resolve().parents[1] / "configs" / "tokens_bd_flash.json"
     configured = RouterConfig.load(config_path)
-    assert configured.max_tokens == 1_000_000
+    assert configured.base_url == "https://api.tokens.bd/v1"
+    assert configured.context_window == 1_000_000
+    assert configured.roles["deriver_escalation"][0].model_id == expected_deepseek
     assert all(
-        spec.max_tokens == 1_000_000
+        spec.max_tokens < configured.context_window
         for specs in configured.roles.values()
         for spec in specs
     )
@@ -166,6 +186,146 @@ def test_model_catalog_exact_alias_and_uncensored_filter(monkeypatch):
         router.close()
 
 
+def test_router_skips_exact_uncensored_alias_even_when_explicitly_allowed(monkeypatch):
+    models = {
+        "deriver_primary": [ModelSpec("safe-abliterated-primary", "google", allow_uncensored=True)],
+        "deriver_escalation": [ModelSpec("escalation", "deepseek")],
+        "auditor_pool": [ModelSpec("auditor", "anthropic")],
+        "utility": [ModelSpec("utility", "zhipu")],
+    }
+    router, _, _ = _router(
+        monkeypatch,
+        models,
+        catalog_ids=[
+            "safe-abliterated-primary",
+            "escalation",
+            "auditor",
+            "utility",
+        ],
+    )
+    try:
+        resolved = router.discover_and_resolve_models()
+        assert "deriver_primary" not in resolved
+    finally:
+        router.close()
+
+
+def test_http_400_clamps_output_tokens_once_without_sending_context_window(monkeypatch):
+    monkeypatch.setenv("TOKENS_BD_API_KEY", "test-key")
+    models = {
+        "deriver_primary": [ModelSpec("primary", "google", max_tokens=8192)],
+        "deriver_escalation": [ModelSpec("escalation", "deepseek")],
+        "auditor_pool": [ModelSpec("auditor", "anthropic")],
+        "utility": [ModelSpec("utility", "zhipu")],
+    }
+    config = _config(models, retry_attempts=0)
+    requested = []
+
+    class Client:
+        def __init__(self, **kwargs):
+            requested.append(kwargs)
+
+        def complete_stream(self, *_args):
+            if len(requested) == 1:
+                raise LLMError("invalid max_tokens", status_code=400)
+            return "recovered"
+
+    router = ModelRouter(config, client_factory=Client, sleep=lambda _delay: None)
+    router.resolved_roles = config.roles
+    try:
+        completion = router.complete("deriver_primary", "system", [])
+    finally:
+        router.close()
+    assert completion.text == "recovered"
+    assert [item["max_tokens"] for item in requested] == [8192, 4096]
+    assert all("context_window" not in item for item in requested)
+    assert completion.attempts[0]["status_code"] == 400
+    assert completion.telemetry["max_tokens"] == 4096
+
+
+def test_http_400_model_failure_fails_over_without_clamping_tokens(monkeypatch):
+    monkeypatch.setenv("TOKENS_BD_API_KEY", "test-key")
+    models = {
+        "deriver_primary": [
+            ModelSpec(
+                "primary",
+                "google",
+                max_tokens=8192,
+                fallback_roles=("deriver_escalation",),
+            )
+        ],
+        "deriver_escalation": [ModelSpec("escalation", "deepseek")],
+        "auditor_pool": [ModelSpec("auditor", "anthropic")],
+        "utility": [ModelSpec("utility", "zhipu")],
+    }
+    config = _config(models, retry_attempts=0)
+    requested = []
+
+    class Client:
+        def __init__(self, **kwargs):
+            self.model = kwargs["model"]
+            requested.append(kwargs)
+
+        def complete_stream(self, *_args):
+            if self.model == "primary":
+                raise LLMError("model primary is not supported", status_code=400)
+            return "recovered"
+
+    router = ModelRouter(config, client_factory=Client, sleep=lambda _delay: None)
+    router.resolved_roles = config.roles
+    try:
+        completion = router.complete("deriver_primary", "system", [])
+    finally:
+        router.close()
+    assert completion.text == "recovered"
+    assert [item["max_tokens"] for item in requested] == [8192, 65_536]
+    assert [item["model_id"] for item in completion.attempts] == ["primary", "escalation"]
+    assert completion.attempts[0]["status_code"] == 400
+    assert completion.telemetry["model_id"] == "escalation"
+
+
+def test_truncated_completion_is_reported_instead_of_raised(monkeypatch):
+    router, _, _ = _router(
+        monkeypatch,
+        completions={"primary": ("partial", "length")},
+    )
+    try:
+        completion = router.complete("deriver_primary", "system", [])
+    finally:
+        router.close()
+    assert completion.text == "partial"
+    assert completion.truncated is True
+    assert completion.telemetry["truncated"] is True
+
+
+def test_utility_is_never_a_deriver_fallback_and_qwen_can_be_referee_preferred(monkeypatch):
+    models = {
+        "deriver_primary": [
+            ModelSpec("primary", "google", fallback_roles=("utility",)),
+        ],
+        "deriver_escalation": [ModelSpec("escalation", "deepseek")],
+        "auditor_pool": [
+            ModelSpec("claude", "anthropic"),
+            ModelSpec("qwen", "qwen"),
+            ModelSpec("hy4", "tencent"),
+        ],
+        "utility": [ModelSpec("glm", "zhipu")],
+    }
+    router, _, calls = _router(monkeypatch, models)
+    try:
+        router.discover_and_resolve_models(strict=True)
+        assert [spec.model_id for spec in router._candidates("deriver_primary")] == ["primary"]
+        router.complete(
+            "auditor_pool",
+            "referee",
+            [],
+            preferred_family="qwen",
+        )
+        assert calls[0] == "qwen"
+    finally:
+        router.close()
+
+
 def test_example_router_config_loads_and_supports_gateway_overrides(monkeypatch):
     source = Path(__file__).parents[1] / "configs" / "tokens_bd_flash.json"
     monkeypatch.setenv("OPENAI_BASE_URL", "https://gateway-override.example/v1")
@@ -174,7 +334,7 @@ def test_example_router_config_loads_and_supports_gateway_overrides(monkeypatch)
     assert config.base_url == "https://gateway-override.example/v1"
     assert config.max_concurrent_requests == 2
     assert config.roles["deriver_primary"][0].model_id == "custom/deriver"
-    assert config.roles["auditor_pool"][0].family == "qwen"
+    assert config.roles["auditor_pool"][0].family == "anthropic"
 
 
 def test_strict_model_discovery_lists_available_ids(monkeypatch):
@@ -422,8 +582,15 @@ def test_workflow_uses_third_family_referee_on_consensus_disagreement(tmp_path):
                 )
             if role == "auditor_pool":
                 return self._completion(
-                    "VERDICT: ACCEPT\nPREVIOUS: none\nBLOCKING: none\n"
-                    "MINOR: none\nINVALIDATE: current\n",
+                    json.dumps(
+                        {
+                            "verdict": "ACCEPT",
+                            "faithfulness_label": 1,
+                            "error_category": None,
+                            "contradiction_quote": None,
+                            "feedback": "",
+                        }
+                    ),
                     role,
                     "tencent",
                     attempt,

@@ -11,6 +11,7 @@ from amplitude_lab.workflows.checks.scalar_eft_amplitude import (
     check_crossing_A1,
     check_crossing_A12,
     check_dimensional_consistency,
+    check_intermediate_consistency,
 )
 from amplitude_lab.workflows.profile import load_profile
 from amplitude_lab.workflows.task import Task
@@ -189,13 +190,14 @@ def test_cli_channel_alias_default_and_invalid_choice(monkeypatch, capsys):
     assert "invalid" in capsys.readouterr().err
 
 
-def test_all_four_amplitude_checkers_accept_paper_equations():
+def test_all_five_amplitude_checkers_accept_paper_equations():
     context = _context(_all_amplitudes())
     results = (
         check_crossing_A1({}, context)
         + check_crossing_A12({}, context)
         + check_amplitude_rg_invariance({}, context)
         + check_dimensional_consistency({}, context)
+        + check_intermediate_consistency({}, context)
     )
     failures = [f"{result.name}: {result.message}" for result in results if not result.passed]
     assert failures == []
@@ -234,7 +236,53 @@ def test_dimensional_checker_reports_mismatched_coefficient_scaling():
     assert any(not item.passed and item.name == "dimension_A1_8" for item in results)
 
 
+def test_intermediate_checker_checks_component_sum_and_uv_pole():
+    expressions = {
+        "A1_4": "c1_4",
+        "tree": "c1_4",
+        "loop_s": "0",
+        "loop_t": "0",
+        "loop_u": "0",
+        "counterterm_msbar": "0",
+        "uv_pole_bare": "s",
+        "counterterm_uv_pole": "-s",
+    }
+    results = check_intermediate_consistency({}, _context(expressions))
+    assert results
+    assert all(item.passed for item in results)
+
+    expressions["loop_s"] = "1"
+    expressions["counterterm_uv_pole"] = "s"
+    results = check_intermediate_consistency({}, _context(expressions))
+    assert any(not item.passed and item.name == "intermediate_A1_4" for item in results)
+    assert any(not item.passed and item.name == "intermediate_uv_pole" for item in results)
+
+
 def test_amplitude_checkers_skip_unselected_channel():
     results = check_crossing_A12({}, _context(_a1_amplitudes(), selected="A1"))
     assert len(results) == 1
     assert results[0].status == "skipped"
+
+
+def test_intermediate_checker_skips_when_optional_keys_absent():
+    results = check_intermediate_consistency({}, _context({"A1_4": "c1_4"}))
+    assert len(results) == 1
+    assert results[0].name == "intermediate_consistency"
+    assert results[0].status == "skipped"
+    assert results[0].passed is True
+
+
+def test_intermediate_checker_scopes_component_sum_to_active_target_only():
+    expressions = {
+        "A1_4": "c1_4",
+        "A12_4": "0",
+        "tree": "c1_4",
+        "loop_s": "0",
+        "loop_t": "0",
+        "loop_u": "0",
+        "counterterm_msbar": "0",
+    }
+    context = _context(expressions, selected="both")
+    results = check_intermediate_consistency({"A1_4": "c1_4"}, context)
+    assert [result.name for result in results] == ["intermediate_A1_4"]
+    assert all(result.passed for result in results)

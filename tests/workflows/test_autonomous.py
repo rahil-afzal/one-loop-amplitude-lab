@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -81,16 +82,28 @@ def audit(
     target="final",
     diagnostic="The equations are consistent.",
     previous=None,
+    *,
+    category=None,
+    faithfulness_label=None,
+    contradiction_quote=None,
+    insert_substep=None,
 ):
     if previous is None:
-        previous = "B1: RESOLVED: corrected" if verdict == "ACCEPT" else "none"
-    lines = [f"VERDICT: {verdict}", f"PREVIOUS: {previous}"]
-    if verdict == "REJECT":
-        lines.append(f"BLOCKING: {diagnostic}")
-    else:
-        lines.append("BLOCKING: none")
-    lines.extend(["MINOR: none", f"INVALIDATE: {target}"])
-    return "\n".join(lines) + "\n"
+        previous = (
+            [["B1", "RESOLVED", "corrected"]] if verdict == "ACCEPT" else []
+        )
+    payload = {
+        "verdict": verdict,
+        "faithfulness_label": 1 if faithfulness_label is None else faithfulness_label,
+        "error_category": category,
+        "contradiction_quote": contradiction_quote,
+        "feedback": diagnostic if verdict == "REJECT" else "",
+        "previous": previous,
+        "invalidate": target,
+    }
+    if insert_substep is not None:
+        payload["insert_substep"] = insert_substep
+    return json.dumps(payload)
 
 
 def execute(tmp_path, derivation_replies, audit_replies, retries=3, on_event=None):
@@ -349,12 +362,15 @@ def test_valid_inserted_substep_gates_only_its_rejected_target(tmp_path):
     auditor = ScriptedLLM(
         [
             audit("ACCEPT", "rules"),
-            (
-                "VERDICT: REJECT\n"
-                "BLOCKING: missing | omitted factor | derive it\n"
-                "INVALIDATE: current\n"
-                'INSERT_SUBSTEP: {"id":"factor","goal":"Derive the omitted factor",'
-                '"depends_on":["lagrangian"]}\n'
+            audit(
+                "REJECT",
+                "current",
+                "missing | omitted factor | derive it",
+                insert_substep={
+                    "id": "factor",
+                    "goal": "Derive the omitted factor",
+                    "depends_on": ["lagrangian"],
+                },
             ),
             audit("ACCEPT", "rules"),
             audit("ACCEPT", "rules"),
@@ -419,11 +435,7 @@ def test_child_invalidation_preserves_independent_sibling_checkpoints(tmp_path):
             audit("ACCEPT", "rules"),
             audit("ACCEPT", "rules"),
             audit("ACCEPT", "rules"),
-            (
-                "VERDICT: REJECT\n"
-                "BLOCKING: sign | interaction sign | re-derive it\n"
-                "INVALIDATE: rules.sign\n"
-            ),
+            audit("REJECT", "rules.sign", "sign | interaction sign | re-derive it"),
             audit("ACCEPT", "rules"),
             audit("ACCEPT", "final"),
         ]
@@ -466,11 +478,7 @@ def test_parent_target_from_nested_audit_retries_parent_prerequisite(tmp_path):
     auditor = ScriptedLLM(
         [
             audit("ACCEPT", "rules"),
-            (
-                "VERDICT: REJECT\n"
-                "BLOCKING: convention | sign | re-check the parent derivation\n"
-                "INVALIDATE: rules\n"
-            ),
+            audit("REJECT", "rules", "convention | sign | re-check the parent derivation"),
             audit("ACCEPT", "rules"),
             audit("ACCEPT", "rules"),
         ]
@@ -586,10 +594,12 @@ def test_repeated_open_issue_does_not_trigger_plan_replacement(tmp_path):
     )
     auditor = ScriptedLLM(
         [
-            "VERDICT: REJECT\nBLOCKING: sign | wrong sign | re-derive\nINVALIDATE: none\n",
-            (
-                "VERDICT: REJECT\nPREVIOUS: B1 STILL OPEN: still inconsistent\n"
-                "BLOCKING: B1 | sign | still wrong | re-derive\nINVALIDATE: none\n"
+            audit("REJECT", "none", "sign | wrong sign | re-derive"),
+            audit(
+                "REJECT",
+                "none",
+                "B1 | sign | still wrong | re-derive",
+                previous=[["B1", "OPEN", "still inconsistent"]],
             ),
         ]
     )
@@ -642,7 +652,7 @@ def test_explicit_rejected_plan_target_replans_once_and_preserves_accepted_child
     auditor = ScriptedLLM(
         [
             audit("ACCEPT", "rules"),
-            ("VERDICT: REJECT\nBLOCKING: factor | wrong factor | re-derive\nINVALIDATE: PLAN\n"),
+            audit("REJECT", "PLAN", "factor | wrong factor | re-derive"),
             audit("ACCEPT", "rules"),
         ]
     )
@@ -777,11 +787,11 @@ def test_synthetic_main_id_collision_does_not_commit_an_insertion(tmp_path):
             "Corrected proposal.",
         ]
     )
-    insertion = (
-        "VERDICT: REJECT\nBLOCKING: missing | derive an omitted prerequisite\n"
-        "INVALIDATE: current\n"
-        'INSERT_SUBSTEP: {"id":"main","goal":"Derive the missing prerequisite",'
-        '"depends_on":[]}\n'
+    insertion = audit(
+        "REJECT",
+        "current",
+        "missing | derive an omitted prerequisite",
+        insert_substep={"id": "main", "goal": "Derive the missing prerequisite", "depends_on": []},
     )
     auditor = ScriptedLLM([insertion, insertion, insertion, audit("ACCEPT", "final")])
     result = run_autonomous_derivation(
@@ -818,15 +828,14 @@ def test_derivation_prompt_requests_checkable_intermediate_explanations():
     assert "Do not provide private chain-of-thought" in DERIVATION_SYSTEM
 
 
-def test_audit_prompt_and_response_use_scoped_text_format():
-    assert "Audit only this step's stated goal and deliverables" in AUDIT_SYSTEM
-    assert "VERDICT: ACCEPT|REJECT" in AUDIT_SYSTEM
-    response = (
-        "VERDICT: REJECT\n"
-        "PREVIOUS: none\n"
-        "BLOCKING: sign | eq. (3) | sign conflicts with convention | re-derive sign\n"
-        "MINOR: none\n"
-        "INVALIDATE: current\n"
+def test_audit_prompt_and_response_use_strict_json_format():
+    assert "Audit only the current checkpoint" in AUDIT_SYSTEM
+    assert '"faithfulness_label"' in AUDIT_SYSTEM
+    assert '"verdict"' in AUDIT_SYSTEM
+    response = audit(
+        "REJECT",
+        "current",
+        "sign | eq. (3) | sign conflicts with convention | re-derive sign",
     )
     parsed = parse_audit(response)
     assert decide(parsed) == "REJECT"
@@ -834,15 +843,11 @@ def test_audit_prompt_and_response_use_scoped_text_format():
     assert "sign conflicts with convention" in parsed.blocking[0]
 
 
-def test_audit_text_format_rejects_acceptance_with_blocking_issue():
-    response = (
-        "VERDICT: ACCEPT\n"
-        "PREVIOUS: none\n"
-        "BLOCKING: sign | eq. (3) | inconsistent | re-derive\n"
-        "MINOR: none\n"
-        "INVALIDATE: none\n"
-    )
+def test_audit_json_rejects_acceptance_with_error_category_and_legacy_text():
+    response = audit("ACCEPT", "none", category="calculation")
     assert decide(parse_audit(response)) == "CONTRADICTORY"
+    legacy = "VERDICT: ACCEPT\nPREVIOUS: none\nBLOCKING: none\n"
+    assert decide(parse_audit(legacy)) == "CONTRADICTORY"
 
 
 def test_plan_requires_agent_defined_lagrangian():
@@ -954,7 +959,7 @@ def test_qed_profiles_complete_markovian_workflow(tmp_path, task_name, expressio
             derivation_replies.append(
                 "QED Lagrangian established.\n"
                 "FINAL_EXPR: SETUP = 1\n"
-                "```checkpoint\nagent checkpoint; retain the harness contract\n```"
+                '```checkpoint\n{"status": "established"}\n```'
             )
         elif substep == "ward_check":
             derivation_replies.append(
@@ -1003,14 +1008,17 @@ def test_accept_with_open_blocking_issue_is_reaudited(tmp_path, previous):
             ],
         )
     )
-    invalid_accept = (
-        f"VERDICT: ACCEPT\nPREVIOUS: {previous}\nBLOCKING: none\nMINOR: none\nINVALIDATE: current\n"
+    previous_rows = (
+        [] if previous == "none" else [["B1", "OPEN", "issue remains unresolved"]]
     )
-    resolved_accept = (
-        "VERDICT: ACCEPT\n"
-        "PREVIOUS: B1: RESOLVED: corrected\n"
-        "PREVIOUS: B2: RESOLVED: validation issue corrected\n"
-        "BLOCKING: none\nMINOR: none\nINVALIDATE: current\n"
+    invalid_accept = audit("ACCEPT", "current", previous=previous_rows)
+    resolved_accept = audit(
+        "ACCEPT",
+        "current",
+        previous=[
+            ["B1", "RESOLVED", "corrected"],
+            ["B2", "RESOLVED", "validation issue corrected"],
+        ],
     )
     derivation = ScriptedLLM(
         [
@@ -1146,7 +1154,7 @@ def test_success_streams_and_saves_audited_deterministic_result(tmp_path):
     assert "All external particles are on shell." in report
     assert "Attempts and audit history" in report
     assert "Deterministic verification" in report
-    assert "VERDICT: ACCEPT" in report
+    assert "**Verdict:** ACCEPT" in report
     assert "```json" not in report
     response = (saved / "response.md").read_text()
     assert "## Proposed Lagrangian and conventions" in response
@@ -1941,3 +1949,191 @@ def test_report_writer_renders_when_pre_rendered_content_is_omitted(tmp_path):
     assert (tmp_path / "result.md").exists()
     assert (tmp_path / "steps.md").exists()
     assert (tmp_path / "response.md").exists()
+
+
+def test_truncated_response_requeues_without_audit_and_uses_remaining_budget(tmp_path):
+    class FakeRouter:
+        config = SimpleNamespace(
+            base_url="https://example.test/v1",
+            roles={
+                "deriver_primary": [
+                    SimpleNamespace(
+                        model_id="model-deriver", family="fam-deriver", max_tokens=64
+                    )
+                ],
+                "auditor_pool": [
+                    SimpleNamespace(
+                        model_id="model-auditor", family="fam-auditor", max_tokens=64
+                    )
+                ],
+            },
+            max_tokens=64,
+            context_window=100,
+        )
+
+        def __init__(self, replies):
+            self.replies = replies
+            self.calls = []
+
+        def deriver_role_for_attempt(self, preferred, _attempt):
+            return preferred, None, False
+
+        def complete(
+            self,
+            role,
+            system,
+            messages,
+            on_token,
+            *,
+            attempt=1,
+            avoid_families=None,
+            escalated=False,
+            max_tokens=None,
+        ):
+            self.calls.append(
+                {
+                    "role": role,
+                    "max_tokens": max_tokens,
+                    "escalated": escalated,
+                    "avoid": avoid_families,
+                    "attempt": attempt,
+                }
+            )
+            text, truncated = self.replies[role].pop(0)
+            row = {
+                "role": role,
+                "family": f"fam-{role}",
+                "model_id": f"model-{role}",
+                "error": None,
+                "selected_as_derivation": True,
+            }
+            return SimpleNamespace(
+                text=text, attempts=[row], truncated=truncated, telemetry=row
+            )
+
+    router = FakeRouter(
+        {
+            "deriver_primary": [
+                (plan(("final", "Establish the Lagrangian and derive the result", [])), False),
+                ("partial derivation that hit the output limit", True),
+                (GOOD, False),
+            ],
+            "auditor_pool": [(audit("ACCEPT", "final"), False)],
+        }
+    )
+    result = run_autonomous_derivation(
+        Task.load("phi4_dim4"),
+        ScriptedLLM([]),
+        ScriptedLLM([]),
+        runs_dir=tmp_path,
+        max_step_retries=2,
+        model_router=router,
+    )
+
+    assert result.status == "completed_verified", result.error
+    assert [attempt.status for attempt in result.attempts] == [
+        "truncated_rejected",
+        "accepted",
+    ]
+    assert result.attempts[0].truncated is True
+    assert [call["role"] for call in router.calls].count("auditor_pool") == 1
+    generation_calls = [
+        call for call in router.calls if call["role"] == "deriver_primary"
+    ][1:]
+    assert [call["max_tokens"] for call in generation_calls] == [None, 99]
+
+
+def test_audit_rejection_records_telemetry_and_escalates_after_faithfulness_2(tmp_path):
+    task = Task("audit_telemetry", "Derive a simple scalar expression.")
+    result = run_autonomous_derivation(
+        task,
+        ScriptedLLM(
+            [
+                plan(("final", "Derive the requested expression", [])),
+                "First draft.\nFINAL_EXPR: A = 1",
+                "Second draft.\nFINAL_EXPR: A = 2",
+            ]
+        ),
+        ScriptedLLM(
+            [
+                audit(
+                    "REJECT",
+                    "final",
+                    "The quoted result was replaced by the author.",
+                    faithfulness_label=2,
+                    contradiction_quote="A = 1",
+                    category="conceptual",
+                ),
+                audit("ACCEPT", "final"),
+            ]
+        ),
+        runs_dir=tmp_path,
+        max_step_retries=1,
+    )
+
+    assert result.status == "completed_unverified"
+    rejected = result.attempts[0]
+    assert rejected.status == "rejected"
+    assert rejected.faithfulness_label == 2
+    assert rejected.error_category == "conceptual"
+    assert rejected.contradiction_quote == "A = 1"
+    snapshot = json.loads((Path(result.run_dir) / "checkpoints.json").read_text())
+    assert snapshot["routing"] == {}
+
+
+def test_route_after_rejection_maps_error_categories_and_faithfulness():
+    parsed = SimpleNamespace
+
+    def audit_result(category=None, label=1, quote=None):
+        return parsed(
+            error_category=category,
+            faithfulness_label=label,
+            contradiction_quote=quote,
+        )
+
+    assert autonomous._route_after_rejection(
+        None, audit_result(category="conceptual")
+    ) == {"action": "escalate", "category": "conceptual"}
+    assert autonomous._route_after_rejection(
+        None, audit_result(label=2, quote="A_loop = old result")
+    ) == {"action": "escalate", "category": "faithfulness"}
+
+    first = autonomous._route_after_rejection(
+        None, audit_result(category="instruction_following")
+    )
+    assert first == {"action": "repair_utility", "category": "instruction_following"}
+    assert autonomous._route_after_rejection(
+        first, audit_result(category="instruction_following")
+    ) == {"action": "escalate", "category": "instruction_following"}
+
+    first = autonomous._route_after_rejection(
+        None, audit_result(category="strong_prior")
+    )
+    assert first == {"action": "convention_lock", "category": "strong_prior"}
+    assert autonomous._route_after_rejection(
+        first, audit_result(category="strong_prior")
+    ) == {"action": "escalate", "category": "strong_prior"}
+
+    first = autonomous._route_after_rejection(
+        None, audit_result(category="calculation")
+    )
+    assert first == {"action": "calculation_retry", "category": "calculation"}
+    assert autonomous._route_after_rejection(
+        first, audit_result(category="calculation")
+    ) == {"action": "escalate", "category": "calculation"}
+
+
+def test_escalated_token_budget_doubles_and_clamps_to_context_window():
+    class Router:
+        config = SimpleNamespace(
+            roles={"deriver_primary": [SimpleNamespace(max_tokens=100)]},
+            max_tokens=100,
+            context_window=350,
+        )
+
+    router = Router()
+    assert autonomous._escalated_token_budget(router, "deriver_primary", 0) is None
+    assert autonomous._escalated_token_budget(router, "deriver_primary", 1) == 200
+    assert autonomous._escalated_token_budget(router, "deriver_primary", 2) == 349
+    assert autonomous._escalated_token_budget(None, "deriver_primary", 2) is None
+

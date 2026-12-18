@@ -81,6 +81,10 @@ class StepAttempt:
     deterministic_checks: dict | None = None
     substep_id: str | None = None
     model_telemetry: list[dict] = field(default_factory=list)
+    faithfulness_label: int | None = None
+    error_category: str | None = None
+    contradiction_quote: str | None = None
+    truncated: bool = False
 
 
 @dataclass
@@ -163,22 +167,33 @@ def _routed_complete(
     attempt=1,
     avoid_families=None,
     escalated=False,
+    max_tokens=None,
 ):
     if router is None:
         return (
             _complete(llm, system, messages, on_token),
             [],
+            False,
         )
+    kwargs = {
+        "attempt": attempt,
+        "avoid_families": avoid_families,
+        "escalated": escalated,
+    }
+    if max_tokens is not None:
+        kwargs["max_tokens"] = max_tokens
     completion = router.complete(
         role,
         system,
         messages,
         on_token,
-        attempt=attempt,
-        avoid_families=avoid_families,
-        escalated=escalated,
+        **kwargs,
     )
-    return completion.text, completion.attempts
+    return (
+        completion.text,
+        completion.attempts,
+        bool(getattr(completion, "truncated", False)),
+    )
 
 
 def _token_handler(
@@ -380,6 +395,8 @@ def _evaluate_step_candidate(proposal, profile, state, result, task, node, key, 
     hygiene = "" if proposal.strip() else "Derivation agent returned an empty step."
     if not hygiene:
         hygiene = _hygiene_problem(proposal, key == last_node)
+    if not hygiene and _checkpoint_block_invalid(proposal):
+        hygiene = "The checkpoint block is not a valid JSON object; repair it."
     if not hygiene:
         hygiene = _final_expr_problem(proposal, profile)
     if not hygiene and key == last_node and "phi4_reference" in profile.checker_ids:
@@ -554,12 +571,8 @@ def _atomic_checkpoint(path: Path, payload: dict) -> None:
 
 
 def _audit_payload(text: str, current_key: str) -> ParsedAudit:
-    """Parse the line-based audit format; a JSON reply is a format error (triggers re-audit)."""
-    parsed = parse_audit(text)
-    stripped = (text or "").lstrip()
-    if stripped.startswith(("{", "`")) and parsed.verdict == "MISSING":
-        parsed.format_errors.append("JSON audit replies are not supported; use the line format")
-    return parsed
+    """Parse the strict JSON audit object; malformed replies trigger a re-audit."""
+    return parse_audit(text)
 
 
 def _ledger_from_accepted(state: dict) -> EqLedger:
@@ -612,7 +625,9 @@ def _checkpoint_object(content: str) -> dict:
     return {}
 
 
-def _repair_checkpoint_with_utility(router, proposal: str, attempt_number: int):
+def _repair_checkpoint_with_utility(
+    router, proposal: str, attempt_number: int, *, force: bool = False
+):
     matches = list(_CHECKPOINT_BLOCK.finditer(proposal or ""))
     if not matches:
         return proposal, []
@@ -621,7 +636,7 @@ def _repair_checkpoint_with_utility(router, proposal: str, attempt_number: int):
         parsed_checkpoint = json.loads(match.group(1))
     except json.JSONDecodeError:
         parsed_checkpoint = None
-    if isinstance(parsed_checkpoint, dict):
+    if isinstance(parsed_checkpoint, dict) and not force:
         return proposal, []
     completion = router.complete(
         "utility",
@@ -640,6 +655,76 @@ def _repair_checkpoint_with_utility(router, proposal: str, attempt_number: int):
         raise error from None
     block = "```checkpoint\n" + json.dumps(repaired, ensure_ascii=False) + "\n```"
     return proposal[: match.start()] + block + proposal[match.end() :], completion.attempts
+
+
+def _checkpoint_block_invalid(proposal: str) -> bool:
+    """True when the last fenced checkpoint block is not a JSON object."""
+    matches = list(_CHECKPOINT_BLOCK.finditer(proposal or ""))
+    if not matches:
+        return False
+    try:
+        return not isinstance(json.loads(matches[-1].group(1)), dict)
+    except json.JSONDecodeError:
+        return True
+
+
+def _attempt_family(attempt: StepAttempt) -> str | None:
+    rows = [row for row in attempt.model_telemetry if row.get("family")]
+    for row in reversed(rows):
+        if row.get("selected_as_derivation"):
+            return row["family"]
+    for row in reversed(rows):
+        if not row.get("error"):
+            return row["family"]
+    return None
+
+
+def _prior_generation_families(state: dict, node: dict) -> set[str]:
+    families: set[str] = set()
+    for attempt in state.get("attempts", []):
+        if attempt.step_id != node["step_id"] or attempt.substep_id != node["substep_id"]:
+            continue
+        family = _attempt_family(attempt)
+        if family:
+            families.add(family)
+    return families
+
+
+def _escalated_token_budget(router, role: str, prior_truncations: int) -> int | None:
+    """Double the output cap per truncation so far, never reaching context_window."""
+    if router is None or prior_truncations < 1:
+        return None
+    config = getattr(router, "config", None)
+    if config is None:
+        return None
+    specs = config.roles.get(role, ())
+    base = max((spec.max_tokens for spec in specs), default=config.max_tokens)
+    cap = max(1, config.context_window - 1)
+    return min(base * (2**prior_truncations), cap)
+
+
+def _route_after_rejection(previous: dict | None, parsed: ParsedAudit) -> dict:
+    """Map a rejected audit to the next attempt's routing directive."""
+    previous = previous or {}
+    category = parsed.error_category
+    unfaithful = parsed.faithfulness_label == 2 and bool(
+        (parsed.contradiction_quote or "").strip()
+    )
+    if category == "conceptual" or unfaithful:
+        return {"action": "escalate", "category": category or "faithfulness"}
+    if category == "instruction_following":
+        if previous.get("action") == "repair_utility":
+            return {"action": "escalate", "category": category}
+        return {"action": "repair_utility", "category": category}
+    if category == "strong_prior":
+        if previous.get("category") == "strong_prior":
+            return {"action": "escalate", "category": category}
+        return {"action": "convention_lock", "category": category}
+    if category == "calculation":
+        if previous.get("category") == "calculation":
+            return {"action": "escalate", "category": category}
+        return {"action": "calculation_retry", "category": category}
+    return {}
 
 
 def _accepted_checkpoint_objects(accepted: dict) -> dict[str, dict]:
@@ -695,6 +780,7 @@ def _snapshot_state(state: dict) -> dict:
         "det_checks": dict(state.get("det_checks", {})),
         "hard_constraints": dict(state.get("hard_constraints", {})),
         "conventions": dict(state.get("conventions", {})),
+        "routing": deepcopy(state.get("routing", {})),
         "interpretation": state.get("interpretation", ""),
         "lagrangian": state.get("lagrangian", ""),
         "strategy": state.get("strategy", ""),
@@ -940,6 +1026,7 @@ def run_autonomous_derivation(
         "replans_used": 0,
         "ledgers": {},
         "feedback": {},
+        "routing": {},
         "conventions": {},
         "error": "",
         "error_code": None,
@@ -1190,7 +1277,7 @@ def run_autonomous_derivation(
         )
         for plan_round in range(2):
             try:
-                plan_text, call_telemetry = _routed_complete(
+                plan_text, call_telemetry, _plan_truncated = _routed_complete(
                     derivation_llm,
                     model_router,
                     "deriver_primary",
@@ -1522,6 +1609,31 @@ def run_autonomous_derivation(
                     avoid_generation_families,
                     escalated,
                 ) = model_router.deriver_role_for_attempt(preferred_role, attempt_number)
+            route = (state.get("routing") or {}).get(key) or {}
+            route_action = route.get("action")
+            if route_action == "escalate":
+                generation_role = (
+                    "deriver_escalation"
+                    if preferred_role == "deriver_primary"
+                    else "deriver_primary"
+                )
+                escalated = True
+                prior_families = _prior_generation_families(state, node)
+                if prior_families:
+                    avoid_generation_families = {
+                        *(avoid_generation_families or set()),
+                        *prior_families,
+                    }
+            prior_truncations = sum(
+                1
+                for item in state.get("attempts", [])
+                if item.step_id == node["step_id"]
+                and item.substep_id == node["substep_id"]
+                and item.truncated
+            )
+            generation_max_tokens = _escalated_token_budget(
+                model_router, generation_role, prior_truncations
+            )
             last_node = nodes[-1]["key"]
             markov = profile.output_target in {
                 "spin_avg_M2",
@@ -1540,6 +1652,23 @@ def run_autonomous_derivation(
                     "deterministic_checks": state.get("det_checks", {}).get(key, []),
                     "diagnostic": feedback,
                 }
+                if prior_truncations:
+                    revision["truncated_retry"] = True
+            route_directive = None
+            if route_action == "convention_lock":
+                route_directive = (
+                    "Convention lock: follow the pinned conventions verbatim; never rescale "
+                    "or substitute textbook signs."
+                )
+            elif route_action == "calculation_retry":
+                route_directive = (
+                    "Calculation retry: correct the flagged algebra using the attached "
+                    "deterministic Python checker diff; keep the established derivation."
+                )
+            if route_directive:
+                if revision is not None:
+                    revision["routing_directive"] = route_directive
+                prompt["routing_directive"] = route_directive
             if markov:
                 ancestors_for_node = ancestors(key, dependency_map)
                 dep_keys = [item["key"] for item in nodes if item["key"] in ancestors_for_node]
@@ -1571,6 +1700,7 @@ def run_autonomous_derivation(
             )
             proposal_parts = []
             generation_telemetry = []
+            generation_truncated = False
             consensus_checks = None
             generation_family = None
             generation_model_id = None
@@ -1670,6 +1800,7 @@ def run_autonomous_derivation(
                                         alternate_completion.telemetry["family"],
                                     },
                                     consensus_used=True,
+                                    preferred_family="qwen",
                                 )
                                 generation_telemetry.extend(referee.attempts)
                                 proposal = referee.text
@@ -1677,6 +1808,7 @@ def run_autonomous_derivation(
                                 generation_model_id = referee.telemetry["model_id"]
                                 consensus_checks = None
                                 referee_used = True
+                                generation_truncated = bool(referee.truncated)
                             else:
                                 consensus_checks = selected_checks
                         else:
@@ -1685,8 +1817,9 @@ def run_autonomous_derivation(
                         proposal = selected_completion.text
                         generation_family = selected_completion.telemetry["family"]
                         generation_model_id = selected_completion.telemetry["model_id"]
+                        generation_truncated = bool(selected_completion.truncated)
                 else:
-                    proposal, generation_telemetry = _routed_complete(
+                    proposal, generation_telemetry, generation_truncated = _routed_complete(
                         derivation_llm,
                         model_router,
                         generation_role,
@@ -1696,6 +1829,7 @@ def run_autonomous_derivation(
                         attempt=attempt_number,
                         avoid_families=avoid_generation_families,
                         escalated=escalated,
+                        max_tokens=generation_max_tokens,
                     )
                     generation_family = next(
                         (
@@ -1718,9 +1852,14 @@ def run_autonomous_derivation(
                     *profile.substep_checkers.get(node["substep_id"] or "", ()),
                     *profile.substep_checkers.get(node["step_id"], ()),
                 }
-                if model_router is not None and "cas_sympy" in applicable_checkers:
+                force_repair = route_action == "repair_utility"
+                if model_router is not None and (
+                    force_repair
+                    or "cas_sympy" in applicable_checkers
+                    or _checkpoint_block_invalid(proposal)
+                ):
                     proposal, repair_telemetry = _repair_checkpoint_with_utility(
-                        model_router, proposal, attempt_number
+                        model_router, proposal, attempt_number, force=force_repair
                     )
                     generation_telemetry.extend(repair_telemetry)
                     if repair_telemetry:
@@ -1772,6 +1911,54 @@ def run_autonomous_derivation(
                 candidate["node_statuses"][key] = "generation_failed"
                 publish(candidate)
                 raise LLMError(f"Derivation agent returned an empty step for {key!r}.")
+
+            if generation_truncated:
+                diagnostic = (
+                    "Previous response hit the output limit. Re-emit a terse, compact "
+                    "derivation: minimal prose, complete equations and checkpoint block."
+                )
+                attempt = StepAttempt(
+                    node["step_id"],
+                    attempt_number,
+                    proposal,
+                    "TRUNCATED",
+                    diagnostic,
+                    "truncated_rejected",
+                    substep_id=node["substep_id"],
+                    model_telemetry=generation_telemetry,
+                    truncated=True,
+                )
+                candidate = deepcopy(state)
+                candidate["model_telemetry"].extend(generation_telemetry)
+                candidate["attempts"].append(attempt)
+                candidate["node_statuses"][key] = "rejected"
+                candidate["feedback"][key] = diagnostic
+                candidate.get("routing", {}).pop(key, None)
+                if candidate["retry_counts"].get(key, 0) >= retry_limit(node):
+                    _exhaust_node(candidate, key, nodes, dependency_map, diagnostic)
+                    publish(candidate)
+                    log.emit(
+                        "step.rejected",
+                        "rejected",
+                        **event_ids,
+                        attempt=attempt_number,
+                        diagnostic=diagnostic,
+                        audit_verdict="TRUNCATED",
+                    )
+                    break
+                candidate["retry_counts"][key] = candidate["retry_counts"].get(key, 0) + 1
+                candidate["node_statuses"][key] = "pending"
+                candidate["queue"] = [key] + [item for item in candidate["queue"] if item != key]
+                publish(candidate)
+                log.emit(
+                    "step.rejected",
+                    "rejected",
+                    **event_ids,
+                    attempt=attempt_number,
+                    diagnostic=diagnostic,
+                    audit_verdict="TRUNCATED",
+                )
+                continue
 
             attempt = StepAttempt(
                 node["step_id"],
@@ -1859,8 +2046,9 @@ def run_autonomous_derivation(
                 for issue in state["ledgers"].get(key, IssueLedger()).issues.values()
             ]
             instruction = (
-                "Audit only; do not solve. Output the line-based format from the system "
-                "prompt. PREVIOUS must cover every previous blocking issue id."
+                "Audit only; do not solve. Return exactly one strict JSON object with the "
+                "five fields from the system prompt (verdict, faithfulness_label, "
+                "error_category, contradiction_quote, feedback); no markdown or extra text."
             )
             if markov:
                 audit_prompt = {
@@ -1915,7 +2103,7 @@ def run_autonomous_derivation(
                         ),
                         None,
                     )
-                    audit_response, audit_telemetry = _routed_complete(
+                    audit_response, audit_telemetry, audit_truncated = _routed_complete(
                         audit_llm,
                         model_router,
                         "auditor_pool",
@@ -1954,9 +2142,11 @@ def run_autonomous_derivation(
                     publish(candidate)
                 raw_audits.append(audit_response)
                 parsed = _audit_payload(audit_response, key)
+                if audit_truncated:
+                    parsed.format_errors.append("audit response was truncated")
                 decision = decide(parsed)
                 audit_validation_error = ""
-                if parsed.verdict == "ACCEPT":
+                if parsed.verdict == "ACCEPT" and parsed.previous_provided:
                     open_issues = state["ledgers"].get(key, IssueLedger())
                     unresolved = open_issues.unresolved_acceptance_ids(parsed.previous)
                     if unresolved:
@@ -2014,6 +2204,9 @@ def run_autonomous_derivation(
             audit_attempt.diagnostic = diagnostic
             audit_attempt.audit_response = audit_response
             audit_attempt.status = "accepted" if verdict == "ACCEPT" else "rejected"
+            audit_attempt.faithfulness_label = chosen.faithfulness_label
+            audit_attempt.error_category = chosen.error_category
+            audit_attempt.contradiction_quote = chosen.contradiction_quote
             candidate = deepcopy(state)
             candidate["attempts"][attempt_index] = audit_attempt
             ledger = candidate["ledgers"].setdefault(key, IssueLedger())
@@ -2059,7 +2252,7 @@ def run_autonomous_derivation(
                         model_router is not None,
                     )
                     try:
-                        new_plan_text, plan_telemetry = _routed_complete(
+                        new_plan_text, plan_telemetry, _replan_truncated = _routed_complete(
                             derivation_llm,
                             model_router,
                             "deriver_primary",
@@ -2317,6 +2510,13 @@ def run_autonomous_derivation(
                     continue
 
                 candidate["feedback"][key] = diagnostic
+                route = _route_after_rejection(
+                    (candidate.get("routing") or {}).get(key), chosen
+                )
+                if route:
+                    candidate.setdefault("routing", {})[key] = route
+                else:
+                    candidate.get("routing", {}).pop(key, None)
                 if candidate["retry_counts"].get(key, 0) >= retry_limit(node):
                     _exhaust_node(candidate, key, nodes, dependency_map, diagnostic)
                     publish(candidate)
@@ -2361,6 +2561,7 @@ def run_autonomous_derivation(
                 "proposal": proposal,
             }
             candidate["feedback"].pop(key, None)
+            candidate.get("routing", {}).pop(key, None)
             candidate["node_statuses"][key] = "accepted"
             if node["key"] == nodes[0]["key"] and not candidate["notation_contract"]:
                 blocks = _CHECKPOINT_BLOCK.findall(proposal)

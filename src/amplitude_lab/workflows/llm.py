@@ -9,7 +9,7 @@ class LLMError(RuntimeError):
         self.status_code = status_code
 
 
-DEFAULT_OPENAI_BASE_URL = "https://tokens.bd/v1"
+DEFAULT_OPENAI_BASE_URL = "https://api.tokens.bd/v1"
 DEFAULT_LLM_TIMEOUT = 180.0
 DEFAULT_OPENAI_MAX_TOKENS = 128000
 DEFAULT_OPENAI_MAX_RETRIES = 2
@@ -178,6 +178,7 @@ class OpenAICompatibleLLM:
         self.max_retries = max_retries
         self.stream_retries = stream_retries
         self.last_usage = {}
+        self.last_finish_reason = None
         self.name = f"openai-compatible:{model}"
 
     @classmethod
@@ -249,6 +250,7 @@ class OpenAICompatibleLLM:
                 content_parts = []
                 finish_reason = None
                 self.last_usage = {}
+                self.last_finish_reason = None
                 try:
                     try:
                         response = client.chat.completions.create(**request)
@@ -326,13 +328,7 @@ class OpenAICompatibleLLM:
                 )
             raise LLMError(message, status_code=getattr(exc, "status_code", None)) from None
 
-        if finish_reason == "length":
-            raise LLMError(
-                "Chat API reached its completion token limit "
-                f"(finish reason: length, OPENAI_MAX_TOKENS={self.max_tokens}); "
-                "the response may be incomplete. Increase OPENAI_MAX_TOKENS if the "
-                "model/provider allows it."
-            )
+        self.last_finish_reason = finish_reason
         if not isinstance(content, str) or not content.strip():
             detail = f" (finish reason: {finish_reason})" if finish_reason else ""
             raise LLMError(

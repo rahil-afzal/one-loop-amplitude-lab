@@ -457,3 +457,118 @@ def check_dimensional_consistency(final: dict, ctx: CheckContext) -> list[CheckR
     if not results:
         results.append(CheckResult("dimensional_consistency", False, "no selected amplitudes"))
     return results
+
+
+@register("check_intermediate_consistency")
+def check_intermediate_consistency(final: dict, ctx: CheckContext) -> list[CheckResult]:
+    checkpoint = checkpoint_data(ctx.proposal)
+    expressions = checkpoint.get("expressions", {})
+    if not isinstance(expressions, dict):
+        expressions = {}
+    expressions = {
+        **expressions,
+        **{
+            key: value
+            for key, value in checkpoint.items()
+            if isinstance(key, str) and isinstance(value, str)
+        },
+    }
+    component_keys = ("tree", "loop_s", "loop_t", "loop_u", "counterterm_msbar")
+    pole_keys = ("uv_pole_bare", "counterterm_uv_pole")
+    if not any(key in expressions for key in (*component_keys, *pole_keys)):
+        return [
+            CheckResult(
+                "intermediate_consistency",
+                True,
+                "optional intermediate expressions were not supplied",
+                status="skipped",
+            )
+        ]
+
+    results = []
+    present_components = [key in expressions for key in component_keys]
+    if any(present_components):
+        missing = [key for key, present in zip(component_keys, present_components, strict=True) if not present]
+        selected = _selected_channels(ctx)
+        channel_keys = tuple(
+            key
+            for channel, keys in (("A1", _A1_KEYS), ("A12", _A12_KEYS))
+            if channel in selected
+            for key in keys
+        )
+        targets = [key for key in ("amplitude", *channel_keys) if key in expressions]
+        active_targets = [key for key in targets if key in final]
+        if active_targets:
+            targets = active_targets
+        elif "amplitude" in targets:
+            targets = ["amplitude"]
+        if missing:
+            results.append(_missing_result("intermediate_amplitude", missing))
+        elif not targets:
+            results.append(
+                CheckResult(
+                    "intermediate_amplitude",
+                    False,
+                    "intermediate components were supplied without an amplitude expression",
+                )
+            )
+        else:
+            try:
+                total = _on_shell(
+                    sum((_symbolic(expressions[key]) for key in component_keys), sp.Integer(0))
+                )
+                for target in targets:
+                    difference = sp.simplify(
+                        _on_shell(_symbolic(expressions[target]) - total)
+                    )
+                    results.append(
+                        CheckResult(
+                            f"intermediate_{target}",
+                            difference == 0,
+                            f"{target} matches the supplied tree and loop components"
+                            if difference == 0
+                            else f"{target} differs from its components by {difference}",
+                            quantity=target,
+                            details={"difference": str(difference)},
+                        )
+                    )
+            except (ArithmeticError, CheckParseError, TypeError, ValueError) as exc:
+                results.append(
+                    CheckResult(
+                        "intermediate_amplitude",
+                        False,
+                        f"intermediate amplitude could not be checked: {exc}",
+                    )
+                )
+
+    present_poles = [key in expressions for key in pole_keys]
+    if any(present_poles):
+        missing = [key for key, present in zip(pole_keys, present_poles, strict=True) if not present]
+        if missing:
+            results.append(_missing_result("intermediate_uv_pole", missing))
+        else:
+            try:
+                residual = sp.simplify(
+                    _symbolic(expressions["uv_pole_bare"])
+                    + _symbolic(expressions["counterterm_uv_pole"])
+                )
+            except (ArithmeticError, CheckParseError, TypeError, ValueError) as exc:
+                results.append(
+                    CheckResult(
+                        "intermediate_uv_pole",
+                        False,
+                        f"UV pole cancellation could not be checked: {exc}",
+                    )
+                )
+            else:
+                results.append(
+                    CheckResult(
+                        "intermediate_uv_pole",
+                        residual == 0,
+                        "bare UV pole is cancelled by the MSbar counterterm"
+                        if residual == 0
+                        else f"UV pole residual is nonzero: {residual}",
+                        details={"residual": str(residual)},
+                    )
+                )
+    return results

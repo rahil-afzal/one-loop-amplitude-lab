@@ -62,6 +62,7 @@ def test_scalar_eft_profile_pins_amplitude_conventions_and_three_phases():
         "check_crossing_A12",
         "check_amplitude_rg_invariance",
         "check_dimensional_consistency",
+        "check_intermediate_consistency",
     )
     planner_prompt = _planner_message("planner", profile)
     assert "Required top-level phases, in order" in planner_prompt

@@ -67,7 +67,15 @@ def test_snapshot_is_v2_with_ledger(tmp_path):
             ],
         }
     )
-    ok = "VERDICT: ACCEPT\nPREVIOUS: none\nBLOCKING: none\nMINOR: none\nINVALIDATE: none\n"
+    ok = json.dumps(
+        {
+            "verdict": "ACCEPT",
+            "faithfulness_label": 1,
+            "error_category": None,
+            "contradiction_quote": None,
+            "feedback": "",
+        }
+    )
     result = autonomous.run_autonomous_derivation(
         task,
         ScriptedLLM([plan, "Rules.\nFINAL_EXPR: q = 2*s", "Aux."]),

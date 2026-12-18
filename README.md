@@ -57,16 +57,28 @@ Derivations need an OpenAI-compatible provider. Copy the example configuration:
 Copy-Item .env.example .env
 ```
 
-Open `.env` and set your gateway API key. The default router profile uses `tokens.bd`:
+Open `.env` and set your gateway API key. The default router profile uses `api.tokens.bd`:
 
 ```dotenv
 TOKENS_BD_API_KEY=your-provider-api-key
-TOKENS_BD_BASE_URL=https://tokens.bd/v1
+TOKENS_BD_BASE_URL=https://api.tokens.bd/v1
 ```
 
 Keep `.env` private; never commit API keys. `OPENAI_API_KEY` and `OPENAI_BASE_URL` are
 accepted as generic OpenAI-compatible aliases. The router profile and model ID overrides
 are documented in `configs\tokens_bd_flash.json`.
+
+Role defaults (see `configs\tokens_bd_flash.json`):
+
+| Role | Model | Output cap | Notes |
+| --- | --- | --- | --- |
+| `deriver_primary` | `google/gemini-3.8-flash` | 65,536 | escalation family switch after repeated rejections |
+| `deriver_escalation` | `deepseek/deepseek-v4.1-flash-1214` | 131,072 | consensus partner and escalation |
+| `auditor_pool` | `claude-haiku-5-5`, `qwen/qwen-3.8-flash`, `hy4-flash` | 65,536 | `qwen` is preferred for the consensus referee |
+| `utility` | `z-ai/glm-5.3-flash` | 8,192 | JSON checkpoint repair only; never a derivation fallback |
+
+`context_window` (1,000,000) is tracked separately from `max_tokens`; the gateway is
+never sent `max_tokens = 1000000`.
 
 ### Model discovery and custom router config
 
@@ -81,9 +93,10 @@ python -m amplitude_lab derive --verify-models
 To customize model IDs, families, aliases, or per-role gateway settings, pass
 `--router-config configs\tokens_bd_flash.json` or set `MODEL_ROUTER_CONFIG`. Model IDs can
 vary by account; `--verify-models` performs a strict preflight and lists the gateway's exact
-IDs when a configured model cannot be resolved. The router requests up to 1,000,000 output
-tokens per call; actual model or gateway limits may be lower. Without a custom config, the
-built-in `tokens.bd` role profile is used.
+IDs when a configured model cannot be resolved. Each role has its own `max_tokens` output
+cap, tracked separately from the 1,000,000-token `context_window`; HTTP 400 token-limit
+errors halve the output cap once before failing over. Without a custom config, the built-in
+`tokens.bd` role profile is used.
 
 ## 4. Run a derivation
 

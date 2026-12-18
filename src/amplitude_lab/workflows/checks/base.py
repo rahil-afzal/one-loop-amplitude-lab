@@ -22,7 +22,7 @@ class CheckResult:
             self.status = "passed" if self.passed else "failed"
         if self.status not in ("passed", "failed", "skipped"):
             raise ValueError(f"invalid check status {self.status!r}")
-        if self.passed != (self.status == "passed"):
+        if self.status != "skipped" and self.passed != (self.status == "passed"):
             raise ValueError("CheckResult.passed must agree with its status")
 
 
